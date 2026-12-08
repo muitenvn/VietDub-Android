@@ -15,6 +15,7 @@ import com.example.data.subtitle.SrtVttParser
 import com.example.data.subtitle.YouTubeInnerTubeExtractor
 import com.example.data.subtitle.YoutubeDlSubtitleExtractor
 import com.example.data.translation.FreeGoogleTranslationProvider
+import com.example.data.translation.GoogleMlKitOfflineTranslator
 import com.example.data.translation.MultiEngineTranslationProvider
 import com.example.data.translation.TranslationRuntimeConfig
 import com.example.data.tts.AndroidSystemTtsProvider
@@ -25,6 +26,7 @@ import com.example.data.tts.TtsTextSanitizer
 import com.example.domain.model.CharacterRole
 import com.example.domain.model.DubbedAudioSegment
 import com.example.domain.model.InputSourceTab
+import com.example.domain.model.OnlineDictionaryPack
 import com.example.domain.model.ResultDisplayMode
 import com.example.domain.model.SrtExportMode
 import com.example.domain.model.SubtitleCue
@@ -72,6 +74,7 @@ class VietDubViewModel(
     private val mediaMuxer: MediaMuxer,
     private val settingsRepository: SettingsRepository,
     private val externalDictionaryRepository: ExternalDictionaryRepository,
+    private val mlKitOfflineTranslator: GoogleMlKitOfflineTranslator,
     private val srtFileExporter: SrtFileExporter,
     private val videoDubbingExporter: VideoDubbingExporter,
     private val cacheRootDir: File,
@@ -90,6 +93,7 @@ class VietDubViewModel(
     init {
         observeSettings()
         observeExternalDictionary()
+        refreshOfflineGoogleModels()
         loadAvailableVoices()
     }
 
@@ -316,7 +320,119 @@ class VietDubViewModel(
     fun clearExternalDictionary() {
         viewModelScope.launch {
             externalDictionaryRepository.clearDictionary()
-            _uiState.update { it.copy(snackbarMessage = "Đã xóa toàn bộ từ điển ngoài đã lưu.") }
+            _uiState.update { it.copy(snackbarMessage = "Đã xóa toàn bộ từ điển đã lưu trên máy.") }
+        }
+    }
+
+    fun restoreBuiltinDictionary() {
+        viewModelScope.launch {
+            try {
+                val stats = externalDictionaryRepository.restoreBuiltinDictionary()
+                _uiState.update {
+                    it.copy(snackbarMessage = "Đã khôi phục từ điển mặc định của VietDub (${stats.entryCount} mục).")
+                }
+            } catch (e: Exception) {
+                _uiState.update {
+                    it.copy(snackbarMessage = "Không khôi phục được từ điển mặc định: ${e.message ?: ""}")
+                }
+            }
+        }
+    }
+
+    fun downloadOnlineDictionaryPack(pack: OnlineDictionaryPack, append: Boolean = true) {
+        if (_uiState.value.dictionaryStats.isDownloading) return
+        viewModelScope.launch {
+            try {
+                val stats = externalDictionaryRepository.downloadOnlinePack(pack = pack, append = append)
+                _uiState.update {
+                    it.copy(
+                        snackbarMessage = "Đã tải xong ${pack.title}! Từ điển của app hiện có ${stats.entryCount} mục."
+                    )
+                }
+            } catch (e: VietDubException) {
+                _uiState.update { it.copy(snackbarMessage = e.userMessage) }
+            } catch (e: Exception) {
+                _uiState.update {
+                    it.copy(snackbarMessage = "Lỗi tải từ điển online: ${e.message ?: "Kiểm tra lại kết nối mạng."}")
+                }
+            }
+        }
+    }
+
+    fun refreshOfflineGoogleModels() {
+        viewModelScope.launch {
+            val codes = mlKitOfflineTranslator.listDownloadedLanguageCodes()
+            _uiState.update { s ->
+                s.copy(offlineGoogleModel = s.offlineGoogleModel.copy(downloadedLangCodes = codes))
+            }
+        }
+    }
+
+    fun downloadOfflineGoogleModelsForCurrentPair() {
+        if (_uiState.value.offlineGoogleModel.isDownloading) return
+        val settings = _uiState.value.settings
+        // Nếu đang để nguồn "auto", tải sẵn Anh → Đích (cặp phổ biến nhất) để dùng ngay không giới hạn
+        val effectiveSrc = if (settings.sourceLang == "auto") "en" else settings.sourceLang
+        val target = settings.targetLang
+
+        viewModelScope.launch {
+            _uiState.update { s ->
+                s.copy(
+                    offlineGoogleModel = s.offlineGoogleModel.copy(
+                        isDownloading = true,
+                        statusMessage = "Đang chuẩn bị tải gói Google Dịch Offline...",
+                    )
+                )
+            }
+            try {
+                mlKitOfflineTranslator.downloadLanguagePair(
+                    sourceLangCode = effectiveSrc,
+                    targetLangCode = target,
+                    onStatus = { msg ->
+                        _uiState.update { s ->
+                            s.copy(offlineGoogleModel = s.offlineGoogleModel.copy(statusMessage = msg))
+                        }
+                    }
+                )
+                val updatedCodes = mlKitOfflineTranslator.listDownloadedLanguageCodes()
+                _uiState.update { s ->
+                    s.copy(
+                        offlineGoogleModel = s.offlineGoogleModel.copy(
+                            downloadedLangCodes = updatedCodes,
+                            isDownloading = false,
+                            statusMessage = null,
+                        ),
+                        snackbarMessage = "Đã tải xong gói Google Dịch Offline (${effectiveSrc.uppercase()} → ${target.uppercase()}). Từ giờ dịch không giới hạn 429!",
+                    )
+                }
+            } catch (e: VietDubException) {
+                _uiState.update { s ->
+                    s.copy(
+                        offlineGoogleModel = s.offlineGoogleModel.copy(isDownloading = false, statusMessage = null),
+                        snackbarMessage = e.userMessage,
+                    )
+                }
+            } catch (e: Exception) {
+                _uiState.update { s ->
+                    s.copy(
+                        offlineGoogleModel = s.offlineGoogleModel.copy(isDownloading = false, statusMessage = null),
+                        snackbarMessage = "Không tải được gói Google Offline: ${e.message ?: "Kiểm tra lại mạng."}",
+                    )
+                }
+            }
+        }
+    }
+
+    fun deleteOfflineGoogleModel(langCode: String) {
+        viewModelScope.launch {
+            mlKitOfflineTranslator.deleteLanguageModel(langCode)
+            val updatedCodes = mlKitOfflineTranslator.listDownloadedLanguageCodes()
+            _uiState.update { s ->
+                s.copy(
+                    offlineGoogleModel = s.offlineGoogleModel.copy(downloadedLangCodes = updatedCodes),
+                    snackbarMessage = "Đã xóa gói Google Offline (${langCode.uppercase()}) khỏi máy.",
+                )
+            }
         }
     }
 
@@ -609,12 +725,14 @@ class VietDubViewModel(
                 }
 
                 val startTranslateMsg = when (settings.translationMode) {
+                    TranslationMode.GOOGLE_OFFLINE_MLKIT ->
+                        "Bắt đầu dịch ${extracted.cues.size} câu bằng Google Dịch Offline (ML Kit · không giới hạn 429)..."
                     TranslationMode.DICTIONARY_ONLY_OFFLINE ->
-                        "Bắt đầu dịch nhanh ${extracted.cues.size} câu bằng từ điển ngoài (0 API)..."
+                        "Bắt đầu dịch nhanh ${extracted.cues.size} câu bằng từ điển của app (0 API)..."
                     TranslationMode.MULTI_API_FAST ->
                         "Bắt đầu dịch song song ${extracted.cues.size} câu qua ${settings.enabledTranslationEngines.size} API miễn phí..."
                     TranslationMode.SINGLE_GOOGLE_FREE ->
-                        "Bắt đầu dịch ${extracted.cues.size} câu bằng Google Dịch miễn phí..."
+                        "Bắt đầu dịch ${extracted.cues.size} câu bằng Google Dịch online (xoay 3 cổng)..."
                 }
 
                 _uiState.update { s ->
@@ -648,6 +766,8 @@ class VietDubViewModel(
                         }
                     }
                 )
+
+                refreshOfflineGoogleModels()
 
                 _uiState.update { s ->
                     val (assignedCues, detectedRoles) = SpeakerDetector.assignCharacters(
@@ -722,12 +842,14 @@ class VietDubViewModel(
                 }
 
                 val startManualMsg = when (settings.translationMode) {
+                    TranslationMode.GOOGLE_OFFLINE_MLKIT ->
+                        "Đang dịch ${parsedCues.size} câu bằng Google Dịch Offline (ML Kit · không giới hạn 429)..."
                     TranslationMode.DICTIONARY_ONLY_OFFLINE ->
-                        "Đang dịch offline ${parsedCues.size} câu bằng từ điển ngoài (0 API)..."
+                        "Đang dịch offline ${parsedCues.size} câu bằng từ điển của app (0 API)..."
                     TranslationMode.MULTI_API_FAST ->
                         "Đang dịch song song ${parsedCues.size} câu qua ${settings.enabledTranslationEngines.size} API miễn phí..."
                     TranslationMode.SINGLE_GOOGLE_FREE ->
-                        "Đang dịch ${parsedCues.size} câu bằng Google Dịch miễn phí..."
+                        "Đang dịch ${parsedCues.size} câu bằng Google Dịch online (xoay 3 cổng)..."
                 }
 
                 _uiState.update { s ->
@@ -774,6 +896,8 @@ class VietDubViewModel(
                     selectedTrackLanguage = settings.sourceLang,
                     isAutoGenerated = false,
                 )
+
+                refreshOfflineGoogleModels()
 
                 _uiState.update { s ->
                     val (assignedCues, detectedRoles) = SpeakerDetector.assignCharacters(
@@ -1490,7 +1614,8 @@ class VietDubViewModel(
                         .build()
 
                     val settingsRepo = SettingsRepository(context)
-                    val dictRepo = ExternalDictionaryRepository(context)
+                    val dictRepo = ExternalDictionaryRepository(context, httpClient)
+                    val mlKitOffline = GoogleMlKitOfflineTranslator()
                     var preferYtDlpCache = false
                     var translationConfigCache = TranslationRuntimeConfig()
                     val innerTube = YouTubeInnerTubeExtractor(httpClient)
@@ -1504,6 +1629,7 @@ class VietDubViewModel(
                     val multiTranslator = MultiEngineTranslationProvider(
                         httpClient = httpClient,
                         dictionaryRepository = dictRepo,
+                        mlKitOfflineTranslator = mlKitOffline,
                         configProvider = { translationConfigCache },
                     )
                     val androidTts = AndroidSystemTtsProvider(context)
@@ -1518,6 +1644,7 @@ class VietDubViewModel(
                         mediaMuxer = AndroidNativeMediaMuxer(),
                         settingsRepository = settingsRepo,
                         externalDictionaryRepository = dictRepo,
+                        mlKitOfflineTranslator = mlKitOffline,
                         srtFileExporter = SrtFileExporter(context),
                         videoDubbingExporter = VideoDubbingExporter(context),
                         cacheRootDir = context.cacheDir,

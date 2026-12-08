@@ -37,6 +37,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
+import com.example.domain.model.OnlineDictionaryPack
 import com.example.domain.model.SrtExportMode
 import com.example.domain.model.SupportedLanguages
 import com.example.domain.model.TranslationMode
@@ -70,6 +71,10 @@ fun SettingsScreen(
     onToggleTranslationEngine: (engineId: String, enabled: Boolean) -> Unit,
     onSetUseDictionaryBeforeApi: (Boolean) -> Unit,
     onSaveCustomLibreUrl: (String) -> Unit,
+    onDownloadOfflineGoogleModels: () -> Unit,
+    onDeleteOfflineGoogleModel: (String) -> Unit,
+    onDownloadOnlineDictionaryPack: (OnlineDictionaryPack) -> Unit,
+    onRestoreBuiltinDictionary: () -> Unit,
     onPickDictionaryFileReplace: () -> Unit,
     onPickDictionaryFileAppend: () -> Unit,
     onImportDictionaryText: (rawText: String, append: Boolean) -> Unit,
@@ -126,15 +131,20 @@ fun SettingsScreen(
 
             TranslationApiSettingsCard(
                 settings = uiState.settings,
+                offlineGoogleModel = uiState.offlineGoogleModel,
                 onSetTranslationMode = onSetTranslationMode,
                 onToggleEngine = onToggleTranslationEngine,
                 onSaveCustomLibreUrl = onSaveCustomLibreUrl,
+                onDownloadOfflineGoogleModels = onDownloadOfflineGoogleModels,
+                onDeleteOfflineGoogleModel = onDeleteOfflineGoogleModel,
             )
 
             ExternalDictionaryCard(
                 stats = uiState.dictionaryStats,
                 useDictionaryBeforeApi = uiState.settings.useDictionaryBeforeApi,
                 onSetUseDictionaryBeforeApi = onSetUseDictionaryBeforeApi,
+                onDownloadOnlinePack = onDownloadOnlineDictionaryPack,
+                onRestoreBuiltinDictionary = onRestoreBuiltinDictionary,
                 onPickDictionaryFileReplace = onPickDictionaryFileReplace,
                 onPickDictionaryFileAppend = onPickDictionaryFileAppend,
                 onImportDictionaryText = onImportDictionaryText,

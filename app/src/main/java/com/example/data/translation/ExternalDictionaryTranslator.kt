@@ -20,6 +20,8 @@ object ExternalDictionaryTranslator {
     private val speakerPrefixRegex = Regex("""^([\p{L}][\p{L}\p{N}\s.'-]{0,20}\s*[:：]\s+)(.+)$""")
     private val wordOrTokenRegex = Regex("""[\p{L}\p{N}]+(?:['’][\p{L}\p{N}]+)*|[^\p{L}\p{N}\s]+|\s+""")
 
+    private val fvdpTagPrefixRegex = Regex("""^(?:\([^)]{1,45}\)\s*)+""")
+
     fun parseDictionaryContent(rawContent: String): LinkedHashMap<String, String> {
         val cleaned = rawContent
             .removePrefix("\uFEFF")
@@ -31,6 +33,11 @@ object ExternalDictionaryTranslator {
         if (cleaned.startsWith("{") || cleaned.startsWith("[")) {
             val fromJson = parseJsonDictionary(cleaned)
             if (fromJson.isNotEmpty()) return fromJson
+        }
+
+        if (looksLikeFvdpDictionary(cleaned)) {
+            val fromFvdp = parseFvdpDictionary(cleaned)
+            if (fromFvdp.isNotEmpty()) return fromFvdp
         }
 
         val result = LinkedHashMap<String, String>()
@@ -46,6 +53,90 @@ object ExternalDictionaryTranslator {
             }
         }
         return result
+    }
+
+    private fun looksLikeFvdpDictionary(cleaned: String): Boolean {
+        var atLines = 0
+        var dashLines = 0
+        var checked = 0
+        var idx = 0
+        while (idx < cleaned.length && checked < 80) {
+            val end = cleaned.indexOf('\n', idx).let { if (it < 0) cleaned.length else it }
+            val line = cleaned.substring(idx, end).trim()
+            if (line.isNotEmpty()) {
+                checked++
+                if (line.startsWith("@") && line.length >= 2) atLines++
+                if (line.startsWith("- ") || line.startsWith("-")) dashLines++
+            }
+            idx = end + 1
+        }
+        return atLines >= 1 && dashLines >= 1
+    }
+
+    /**
+     * Phân tích định dạng từ điển mở FVDP (ví dụ anhviet109K.txt):
+     * @hello /hə'lou/
+     * * thán từ
+     * - chào, xin chào
+     * =hello!+chào anh!
+     */
+    private fun parseFvdpDictionary(cleaned: String): LinkedHashMap<String, String> {
+        val result = LinkedHashMap<String, String>()
+        var currentKey: String? = null
+        var hasMeaningForCurrent = false
+
+        var idx = 0
+        val len = cleaned.length
+        while (idx < len) {
+            val end = cleaned.indexOf('\n', idx).let { if (it < 0) len else it }
+            val line = cleaned.substring(idx, end).trim()
+            idx = end + 1
+
+            if (line.isEmpty()) continue
+
+            if (line.startsWith("@")) {
+                val withoutAt = line.substring(1)
+                val slashPos = withoutAt.indexOf('/')
+                val rawHead = if (slashPos > 0) withoutAt.substring(0, slashPos) else withoutAt
+                val normalized = normalizeKey(rawHead)
+                currentKey = normalized.takeIf { it.isNotEmpty() }
+                hasMeaningForCurrent = currentKey != null && result.containsKey(currentKey)
+                continue
+            }
+
+            if (currentKey != null && !hasMeaningForCurrent && line.startsWith("-")) {
+                val meaning = cleanFvdpMeaning(line.substring(1))
+                if (meaning.isNotEmpty()) {
+                    result[currentKey] = meaning
+                    hasMeaningForCurrent = true
+                }
+            }
+        }
+        return result
+    }
+
+    private fun cleanFvdpMeaning(raw: String): String {
+        var text = raw.trim()
+        if (text.isEmpty()) return ""
+        // Bỏ nhãn ngữ cảnh đầu dòng kiểu "(từ Mỹ,nghĩa Mỹ) (thông tục)"
+        text = text.replace(fvdpTagPrefixRegex, "").trim()
+        if (text.isEmpty()) return ""
+        // Tách lấy nghĩa chính đầu tiên trước dấu chấm phẩy
+        val semi = text.indexOf(';')
+        if (semi > 0) {
+            text = text.substring(0, semi).trim()
+        }
+        // Nếu nghĩa vẫn có nhiều cụm ngăn bởi dấu phẩy, lấy cụm gọn đầu tiên để dịch phụ đề tự nhiên
+        val comma = text.indexOf(',')
+        if (comma > 0 && text.length > 26) {
+            text = text.substring(0, comma).trim()
+        }
+        // Bỏ chú thích trong ngoặc ở cuối nếu dài
+        val paren = text.indexOf('(')
+        if (paren > 2) {
+            text = text.substring(0, paren).trim()
+        }
+        return text.replace(multiSpaceRegex, " ").trim().trimEnd(',', ';', ':')
     }
 
     private fun parseJsonDictionary(jsonText: String): LinkedHashMap<String, String> {

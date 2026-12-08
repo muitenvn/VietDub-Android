@@ -73,4 +73,30 @@ class ExternalDictionaryTranslatorTest {
         assertEquals("xin chào thế giới!", result[0].translatedText)
         assertEquals("tôi yêu bạn", result[1].translatedText)
     }
+
+    @Test
+    fun parsesFvdpDictionaryFormatAndTranslatesOffline() {
+        val fvdpSample = """
+            @hello /hə'lou/
+            * thán từ
+            - (thông tục) chào, xin chào; alo
+            =hello!+chào anh!
+
+            @world /wə:ld/
+            * danh từ
+            - thế giới; hoàn cầu (nghĩa bóng: giới, ngành)
+
+            @good morning /gud 'mɔ:niŋ/
+            * thán từ
+            - chào buổi sáng
+        """.trimIndent()
+
+        val parsed = ExternalDictionaryTranslator.parseDictionaryContent(fvdpSample)
+        assertEquals("chào, xin chào", parsed["hello"])
+        assertEquals("thế giới", parsed["world"])
+        assertEquals("chào buổi sáng", parsed["good morning"])
+
+        val dict = ExternalDictionaryTranslator.CompiledDictionary(parsed)
+        assertEquals("Chào buổi sáng, thế giới!", dict.translateOffline("Good morning, world!"))
+    }
 }

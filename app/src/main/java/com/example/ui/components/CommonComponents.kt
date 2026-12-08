@@ -129,6 +129,62 @@ fun TonalSegmentedRow(
 }
 
 @Composable
+fun TonalSegmentedGrid(
+    options: List<Pair<String, String>>,
+    selectedKey: String,
+    onSelect: (String) -> Unit,
+    modifier: Modifier = Modifier,
+    columns: Int = 2,
+    testTagPrefix: String = "segment_grid",
+) {
+    val rows = options.chunked(columns.coerceAtLeast(1))
+    Column(
+        modifier = modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(12.dp))
+            .background(VietDubSurface2)
+            .border(1.dp, VietDubBorder, RoundedCornerShape(12.dp))
+            .padding(4.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        rows.forEach { rowItems ->
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                rowItems.forEach { (key, label) ->
+                    val selected = key == selectedKey
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .heightIn(min = 48.dp)
+                            .clip(RoundedCornerShape(9.dp))
+                            .background(if (selected) VietDubSelected else Color.Transparent)
+                            .then(
+                                if (selected) Modifier.border(1.dp, VietDubBorderActive, RoundedCornerShape(9.dp))
+                                else Modifier
+                            )
+                            .clickable { onSelect(key) }
+                            .testTag("${testTagPrefix}_$key")
+                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = label,
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                            color = if (selected) VietDubAccent else VietDubTextSecondary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
 fun SectionHeader(
     title: String,
     subtitle: String? = null,

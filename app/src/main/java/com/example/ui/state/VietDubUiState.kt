@@ -4,6 +4,7 @@ import com.example.data.storage.UserSettings
 import com.example.domain.model.CharacterRole
 import com.example.domain.model.ExternalDictionaryStats
 import com.example.domain.model.InputSourceTab
+import com.example.domain.model.OfflineGoogleModelUiState
 import com.example.domain.model.ResultDisplayMode
 import com.example.domain.model.SrtExportMode
 import com.example.domain.model.SubtitleCue
@@ -98,6 +99,7 @@ data class VietDubUiState(
     val importedFileName: String? = null,
     val settings: UserSettings = UserSettings(),
     val dictionaryStats: ExternalDictionaryStats = ExternalDictionaryStats(),
+    val offlineGoogleModel: OfflineGoogleModelUiState = OfflineGoogleModelUiState(),
     val availableVoices: List<VoiceOption> = emptyList(),
     val isPreviewingVoice: Boolean = false,
     val previewingVoiceId: String? = null,

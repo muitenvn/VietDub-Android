@@ -2,6 +2,7 @@ package com.example.data.translation
 
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -17,6 +18,8 @@ import org.json.JSONObject
 import java.io.IOException
 import java.net.URLEncoder
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
+import kotlin.random.Random
 
 internal class ApiEngineFailure(
     val engineId: String,
@@ -42,8 +45,18 @@ internal interface BatchTranslationApiClient {
     fun cancelActive()
 }
 
-private const val SHARED_BROWSER_UA =
-    "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
+private val ROTATING_USER_AGENTS = listOf(
+    "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Mobile Safari/537.36",
+    "Mozilla/5.0 (Linux; Android 15; SM-S928B) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Mobile Safari/537.36",
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36",
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36",
+)
+private val uaCounter = AtomicInteger(0)
+
+private fun nextUserAgent(): String {
+    val idx = Math.floorMod(uaCounter.getAndIncrement(), ROTATING_USER_AGENTS.size)
+    return ROTATING_USER_AGENTS[idx]
+}
 
 private fun executeTrackedString(
     httpClient: OkHttpClient,
@@ -87,7 +100,8 @@ private fun executeTrackedString(
 }
 
 /**
- * 1. Google Dịch GTX (translate.googleapis.com) — ổn định, hỗ trợ batch qua newline + tách đôi nếu lệch dòng.
+ * 1. Google Dịch GTX (xoay vòng 3 tên miền & client `gtx` / `at` / `dict-chrome-ex` + gom lô lớn 3.800 ký tự
+ * để giảm mạnh số lượng request HTTP — kỹ thuật chống 429 phổ biến của các trình dịch phụ đề).
  */
 internal class GoogleGtxApiClient(
     private val httpClient: OkHttpClient,
@@ -95,10 +109,17 @@ internal class GoogleGtxApiClient(
 
     override val engineId: String = "google_gtx"
     override val shortLabel: String = "Google GTX"
-    override val maxBatchLines: Int = 24
-    override val maxBatchChars: Int = 2000
+    override val maxBatchLines: Int = 38
+    override val maxBatchChars: Int = 3600
 
     private val activeCalls = ConcurrentHashMap.newKeySet<Call>()
+    private val hostRotation = AtomicInteger(0)
+
+    private val endpoints = listOf(
+        "https://translate.googleapis.com/translate_a/single" to "gtx",
+        "https://translate.google.com/translate_a/single" to "at",
+        "https://translate.google.com.vn/translate_a/single" to "gtx",
+    )
 
     override fun cancelActive() {
         activeCalls.forEach { runCatching { it.cancel() } }
@@ -113,49 +134,82 @@ internal class GoogleGtxApiClient(
         currentCoroutineContext().ensureActive()
         if (lines.isEmpty()) return emptyList()
         if (lines.size == 1) {
-            return listOf(translateSingle(lines[0], sourceLang, targetLang))
+            return listOf(translateSingleWithRotation(lines[0], sourceLang, targetLang))
         }
 
         val joined = lines.joinToString("\n")
-        val raw = translateSingle(joined, sourceLang, targetLang)
+        val raw = translateSingleWithRotation(joined, sourceLang, targetLang)
         val split = raw.replace("\r\n", "\n").split("\n").map { it.trim() }
         if (split.size == lines.size && split.none { it.isEmpty() }) {
             return split
         }
 
-        // Chia đôi để giữ khớp 1-1 chính xác
         val mid = lines.size / 2
         val left = translateBatch(lines.subList(0, mid), sourceLang, targetLang)
         val right = translateBatch(lines.subList(mid, lines.size), sourceLang, targetLang)
         return left + right
     }
 
-    private suspend fun translateSingle(text: String, sourceLang: String, targetLang: String): String {
-        currentCoroutineContext().ensureActive()
-        val formBody = FormBody.Builder()
-            .add("client", "gtx")
-            .add("sl", sourceLang)
-            .add("tl", targetLang)
-            .add("dt", "t")
-            .add("q", text)
-            .build()
+    private suspend fun translateSingleWithRotation(text: String, sourceLang: String, targetLang: String): String {
+        val start = Math.floorMod(hostRotation.getAndIncrement(), endpoints.size)
+        var lastErr: ApiEngineFailure? = null
 
-        val request = Request.Builder()
-            .url("https://translate.googleapis.com/translate_a/single")
-            .header("User-Agent", SHARED_BROWSER_UA)
-            .post(formBody)
-            .build()
+        for (attempt in endpoints.indices) {
+            currentCoroutineContext().ensureActive()
+            val (url, clientParam) = endpoints[(start + attempt) % endpoints.size]
+            val formBody = FormBody.Builder()
+                .add("client", clientParam)
+                .add("sl", sourceLang)
+                .add("tl", targetLang)
+                .add("dt", "t")
+                .add("dj", "1")
+                .add("q", text)
+                .build()
 
-        val body = executeTrackedString(httpClient, activeCalls, engineId, request)
-        return try {
-            val root = JSONArray(body)
-            val sentences = root.optJSONArray(0)
-                ?: throw ApiEngineFailure(engineId, false, "Phản hồi Google GTX không hợp lệ.")
-            val sb = StringBuilder()
-            for (i in 0 until sentences.length()) {
-                sb.append(sentences.optJSONArray(i)?.optString(0, "").orEmpty())
+            val request = Request.Builder()
+                .url(url)
+                .header("User-Agent", nextUserAgent())
+                .header("Accept-Language", "vi-VN,vi;q=0.9,en;q=0.8")
+                .post(formBody)
+                .build()
+
+            try {
+                val body = executeTrackedString(httpClient, activeCalls, engineId, request)
+                val parsed = parseGoogleSingleResponse(body)
+                if (parsed.isNotEmpty()) return parsed
+            } catch (e: ApiEngineFailure) {
+                lastErr = e
+                if (attempt < endpoints.lastIndex) {
+                    // Nghỉ ngắn có jitter ngẫu nhiên trước khi đổi tên miền Google khác
+                    delay(350L + Random.nextLong(150L, 550L))
+                }
             }
-            sb.toString().trim()
+        }
+        throw lastErr ?: ApiEngineFailure(engineId, true, "Google GTX tạm thời bị giới hạn.")
+    }
+
+    private fun parseGoogleSingleResponse(body: String): String {
+        val trimmed = body.trim()
+        return try {
+            if (trimmed.startsWith("{")) {
+                val obj = JSONObject(trimmed)
+                val sentences = obj.optJSONArray("sentences")
+                    ?: throw ApiEngineFailure(engineId, false, "Phản hồi JSON Google không có sentences.")
+                val sb = StringBuilder()
+                for (i in 0 until sentences.length()) {
+                    sb.append(sentences.optJSONObject(i)?.optString("trans", "").orEmpty())
+                }
+                sb.toString().trim()
+            } else {
+                val root = JSONArray(trimmed)
+                val sentences = root.optJSONArray(0)
+                    ?: throw ApiEngineFailure(engineId, false, "Phản hồi mảng Google không hợp lệ.")
+                val sb = StringBuilder()
+                for (i in 0 until sentences.length()) {
+                    sb.append(sentences.optJSONArray(i)?.optString(0, "").orEmpty())
+                }
+                sb.toString().trim()
+            }
         } catch (e: ApiEngineFailure) {
             throw e
         } catch (e: Exception) {
@@ -165,8 +219,8 @@ internal class GoogleGtxApiClient(
 }
 
 /**
- * 2. Google Clients5 (clients5.google.com/translate_a/t) — hỗ trợ gửi nhiều tham số `q` trong 1 POST,
- * trả về mảng khớp 1-1 từng câu không bao giờ lệch dòng và tách luồng giới hạn riêng với GTX.
+ * 2. Google Clients5 / Translate_a/t — gửi nhiều tham số `q` trong 1 POST, khớp 1-1 tuyệt đối,
+ * gom lô lớn (~34 câu) và tự đổi giữa `clients5.google.com` và `translate.googleapis.com/translate_a/t`.
  */
 internal class GoogleClients5ApiClient(
     private val httpClient: OkHttpClient,
@@ -174,10 +228,15 @@ internal class GoogleClients5ApiClient(
 
     override val engineId: String = "google_clients5"
     override val shortLabel: String = "Google C5"
-    override val maxBatchLines: Int = 22
-    override val maxBatchChars: Int = 1800
+    override val maxBatchLines: Int = 34
+    override val maxBatchChars: Int = 3200
 
     private val activeCalls = ConcurrentHashMap.newKeySet<Call>()
+    private val endpointCounter = AtomicInteger(0)
+    private val urls = listOf(
+        "https://clients5.google.com/translate_a/t",
+        "https://translate.googleapis.com/translate_a/t",
+    )
 
     override fun cancelActive() {
         activeCalls.forEach { runCatching { it.cancel() } }
@@ -192,48 +251,132 @@ internal class GoogleClients5ApiClient(
         currentCoroutineContext().ensureActive()
         if (lines.isEmpty()) return emptyList()
 
-        val formBuilder = FormBody.Builder()
-            .add("client", "dict-chrome-ex")
-            .add("sl", sourceLang)
-            .add("tl", targetLang)
-        for (line in lines) {
-            formBuilder.add("q", line)
-        }
+        val start = Math.floorMod(endpointCounter.getAndIncrement(), urls.size)
+        var lastError: ApiEngineFailure? = null
 
-        val request = Request.Builder()
-            .url("https://clients5.google.com/translate_a/t")
-            .header("User-Agent", SHARED_BROWSER_UA)
-            .post(formBuilder.build())
-            .build()
+        for (attempt in urls.indices) {
+            currentCoroutineContext().ensureActive()
+            val formBuilder = FormBody.Builder()
+                .add("client", "dict-chrome-ex")
+                .add("sl", sourceLang)
+                .add("tl", targetLang)
+            for (line in lines) {
+                formBuilder.add("q", line)
+            }
 
-        val body = executeTrackedString(httpClient, activeCalls, engineId, request)
-        return try {
-            val arr = JSONArray(body)
-            if (arr.length() != lines.size) {
-                throw ApiEngineFailure(engineId, false, "Số dòng Clients5 trả về (${arr.length()}) không khớp (${lines.size}).")
+            val request = Request.Builder()
+                .url(urls[(start + attempt) % urls.size])
+                .header("User-Agent", nextUserAgent())
+                .post(formBuilder.build())
+                .build()
+
+            try {
+                val body = executeTrackedString(httpClient, activeCalls, engineId, request)
+                val arr = JSONArray(body)
+                if (arr.length() != lines.size) {
+                    throw ApiEngineFailure(engineId, false, "Số dòng Clients5 (${arr.length()}) không khớp (${lines.size}).")
+                }
+                val out = ArrayList<String>(lines.size)
+                for (i in 0 until arr.length()) {
+                    val item = arr.opt(i)
+                    val translated = when (item) {
+                        is JSONArray -> item.optString(0, "")
+                        is String -> item
+                        else -> ""
+                    }.trim()
+                    out.add(translated.ifBlank { lines[i] })
+                }
+                return out
+            } catch (e: ApiEngineFailure) {
+                lastError = e
+                if (attempt < urls.lastIndex) {
+                    delay(300L + Random.nextLong(100L, 400L))
+                }
+            } catch (e: Exception) {
+                lastError = ApiEngineFailure(engineId, false, "Lỗi phân tích JSON Google Clients5.", e)
             }
-            val out = ArrayList<String>(lines.size)
-            for (i in 0 until arr.length()) {
-                val item = arr.opt(i)
-                val translated = when (item) {
-                    is JSONArray -> item.optString(0, "")
-                    is String -> item
-                    else -> ""
-                }.trim()
-                out.add(translated.ifBlank { lines[i] })
-            }
-            out
-        } catch (e: ApiEngineFailure) {
-            throw e
-        } catch (e: Exception) {
-            throw ApiEngineFailure(engineId, false, "Lỗi phân tích JSON Google Clients5.", e)
         }
+        throw lastError ?: ApiEngineFailure(engineId, true, "Google Clients5 tạm bị giới hạn.")
     }
 }
 
 /**
- * 3. Microsoft Edge Translator (miễn phí không cần API key) — lấy JWT miễn phí từ edge.microsoft.com/translate/auth
- * và gửi mảng JSON tới 25 câu trong 1 lần gọi, khớp 1-1 tuyệt đối, tốc độ rất cao.
+ * 3. Google Translate Mobile HTML (`translate.google.com/m`) — trang di động cực nhẹ có nhóm hạn mức
+ * tách biệt hẳn với `/translate_a/single`, thường vẫn chạy tốt ngay cả khi GTX bị 429.
+ */
+internal class GoogleMobileHtmlApiClient(
+    private val httpClient: OkHttpClient,
+) : BatchTranslationApiClient {
+
+    override val engineId: String = "google_mobile_web"
+    override val shortLabel: String = "Google /m"
+    override val maxBatchLines: Int = 20
+    override val maxBatchChars: Int = 1600
+
+    private val activeCalls = ConcurrentHashMap.newKeySet<Call>()
+    private val resultDivRegex = Regex("""<div class="result-container">([\s\S]*?)</div>""", RegexOption.IGNORE_CASE)
+
+    override fun cancelActive() {
+        activeCalls.forEach { runCatching { it.cancel() } }
+        activeCalls.clear()
+    }
+
+    override suspend fun translateBatch(
+        lines: List<String>,
+        sourceLang: String,
+        targetLang: String,
+    ): List<String> {
+        currentCoroutineContext().ensureActive()
+        if (lines.isEmpty()) return emptyList()
+
+        val joined = lines.joinToString("\n")
+        val url = "https://translate.google.com/m".toHttpUrl().newBuilder()
+            .addQueryParameter("sl", sourceLang)
+            .addQueryParameter("tl", targetLang)
+            .addQueryParameter("hl", targetLang.substringBefore("-"))
+            .addQueryParameter("q", joined)
+            .build()
+
+        val req = Request.Builder()
+            .url(url)
+            .header("User-Agent", nextUserAgent())
+            .header("Accept", "text/html,application/xhtml+xml")
+            .get()
+            .build()
+
+        val html = executeTrackedString(httpClient, activeCalls, engineId, req)
+        val match = resultDivRegex.find(html)
+            ?: throw ApiEngineFailure(engineId, true, "Google Mobile /m không trả khung kết quả.")
+
+        val decoded = decodeHtmlEntities(match.groupValues[1]).trim()
+        if (lines.size == 1) return listOf(decoded.ifBlank { lines[0] })
+
+        val split = decoded.replace("\r\n", "\n").split("\n").map { it.trim() }
+        if (split.size == lines.size && split.none { it.isEmpty() }) {
+            return split
+        }
+        throw ApiEngineFailure(engineId, false, "Google Mobile /m lệch số dòng (${split.size}/${lines.size}).")
+    }
+
+    private fun decodeHtmlEntities(raw: String): String {
+        return raw
+            .replace("&amp;", "&")
+            .replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&quot;", "\"")
+            .replace("&#39;", "'")
+            .replace("&apos;", "'")
+            .replace("&#x27;", "'")
+            .replace("&nbsp;", " ")
+            .replace(Regex("""&#(\d+);""")) { m ->
+                m.groupValues[1].toIntOrNull()?.toChar()?.toString() ?: m.value
+            }
+    }
+}
+
+/**
+ * 4. Microsoft Edge Translator (miễn phí không cần API key) — gửi mảng JSON tới 40 câu trong 1 lần gọi,
+ * khớp 1-1 tuyệt đối, hoàn toàn không dính giới hạn của Google.
  */
 internal class MicrosoftEdgeApiClient(
     private val httpClient: OkHttpClient,
@@ -241,8 +384,8 @@ internal class MicrosoftEdgeApiClient(
 
     override val engineId: String = "microsoft_edge"
     override val shortLabel: String = "Edge"
-    override val maxBatchLines: Int = 25
-    override val maxBatchChars: Int = 2400
+    override val maxBatchLines: Int = 40
+    override val maxBatchChars: Int = 3800
 
     private val activeCalls = ConcurrentHashMap.newKeySet<Call>()
     private val tokenMutex = Mutex()
@@ -302,7 +445,7 @@ internal class MicrosoftEdgeApiClient(
         val request = Request.Builder()
             .url(urlBuilder.build())
             .header("Authorization", "Bearer $token")
-            .header("User-Agent", SHARED_BROWSER_UA)
+            .header("User-Agent", nextUserAgent())
             .header("Content-Type", "application/json; charset=UTF-8")
             .post(payload.toString().toRequestBody(JSON_MEDIA_TYPE))
             .build()
@@ -339,7 +482,7 @@ internal class MicrosoftEdgeApiClient(
         }
         val req = Request.Builder()
             .url("https://edge.microsoft.com/translate/auth")
-            .header("User-Agent", SHARED_BROWSER_UA)
+            .header("User-Agent", nextUserAgent())
             .get()
             .build()
         val token = executeTrackedString(httpClient, activeCalls, engineId, req).trim()
@@ -366,7 +509,7 @@ internal class MicrosoftEdgeApiClient(
 }
 
 /**
- * 4. Lingva Translate — máy chủ công khai độc lập, không cần API key, hỗ trợ `auto`.
+ * 5. Lingva Translate — máy chủ công khai độc lập, không cần API key, hỗ trợ `auto`.
  */
 internal class LingvaApiClient(
     private val httpClient: OkHttpClient,
@@ -412,7 +555,7 @@ internal class LingvaApiClient(
             currentCoroutineContext().ensureActive()
             val req = Request.Builder()
                 .url("$base/api/v1/$src/$tgt/$encoded")
-                .header("User-Agent", SHARED_BROWSER_UA)
+                .header("User-Agent", nextUserAgent())
                 .get()
                 .build()
             try {
@@ -438,7 +581,7 @@ internal class LingvaApiClient(
 }
 
 /**
- * 5. MyMemory Free API — nguồn dịch miễn phí độc lập hoàn toàn (chạy khi xác định ngôn ngữ nguồn != auto).
+ * 6. MyMemory Free API — nguồn dịch miễn phí độc lập hoàn toàn (chạy khi xác định ngôn ngữ nguồn != auto).
  */
 internal class MyMemoryApiClient(
     private val httpClient: OkHttpClient,
@@ -482,7 +625,7 @@ internal class MyMemoryApiClient(
 
         val req = Request.Builder()
             .url(url)
-            .header("User-Agent", SHARED_BROWSER_UA)
+            .header("User-Agent", nextUserAgent())
             .get()
             .build()
 
@@ -513,7 +656,7 @@ internal class MyMemoryApiClient(
 }
 
 /**
- * 6. LibreTranslate tự cấu hình (tùy chọn — chỉ chạy khi người dùng tự nhập URL máy chủ riêng trong Cài đặt).
+ * 7. LibreTranslate tự cấu hình (tùy chọn — chỉ chạy khi người dùng tự nhập URL máy chủ riêng trong Cài đặt).
  */
 internal class CustomLibreTranslateApiClient(
     private val httpClient: OkHttpClient,
@@ -522,8 +665,8 @@ internal class CustomLibreTranslateApiClient(
 
     override val engineId: String = "custom_libre"
     override val shortLabel: String = "Libre"
-    override val maxBatchLines: Int = 20
-    override val maxBatchChars: Int = 2000
+    override val maxBatchLines: Int = 24
+    override val maxBatchChars: Int = 2400
 
     private val activeCalls = ConcurrentHashMap.newKeySet<Call>()
 
@@ -556,7 +699,7 @@ internal class CustomLibreTranslateApiClient(
 
         val req = Request.Builder()
             .url(url)
-            .header("User-Agent", SHARED_BROWSER_UA)
+            .header("User-Agent", nextUserAgent())
             .header("Content-Type", "application/json")
             .post(payload.toString().toRequestBody(JSON_MEDIA_TYPE))
             .build()

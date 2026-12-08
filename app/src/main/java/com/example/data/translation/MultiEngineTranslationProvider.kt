@@ -28,24 +28,27 @@ data class TranslationRuntimeConfig(
 )
 
 /**
- * Bộ điều phối dịch siêu tốc:
- * - Chế độ Từ điển ngoài (0 API · Offline): dịch tức thì hoàn toàn trên máy không gọi mạng.
- * - Chế độ Đa API song song: ưu tiên khớp từ điển ngoài trước (0 ms), khử trùng lặp câu giống nhau,
- *   rồi chia lô chạy song song qua nhiều API miễn phí (Microsoft Edge, Google Clients5, Google GTX,
- *   Lingva, MyMemory, LibreTranslate tùy chọn) kèm tự động né API đang quá tải/429.
+ * Bộ điều phối dịch tốc độ cao và chống giới hạn 429:
+ * - Chế độ Google Offline (ML Kit): dịch bằng mô hình neural chính chủ Google ngay trên máy, 0 giới hạn 429.
+ * - Chế độ Từ điển của app (0 API): dịch tức thì 100% offline bằng từ điển tích hợp / tải về.
+ * - Chế độ Đa API song song & Google online: ưu tiên khớp từ điển trước (0 ms), khử trùng lặp,
+ *   gom lô lớn xoay tên miền/cổng (Edge, Google Clients5, Google Mobile /m, Google GTX, Lingva, MyMemory),
+ *   và tự chuyển sang Google Offline (ML Kit) nếu toàn bộ cổng online đồng loạt bị giới hạn 429.
  */
 class MultiEngineTranslationProvider(
     httpClient: OkHttpClient,
     private val dictionaryRepository: ExternalDictionaryRepository,
+    private val mlKitOfflineTranslator: GoogleMlKitOfflineTranslator,
     private val configProvider: () -> TranslationRuntimeConfig,
 ) : TranslationProvider {
 
     override val id: String = "multi_engine_free_and_dictionary"
-    override val displayName: String = "Đa API miễn phí + Từ điển ngoài"
+    override val displayName: String = "Google Offline + Đa API miễn phí + Từ điển app"
     override val requiresApiKey: Boolean = false
 
     private val edgeClient = MicrosoftEdgeApiClient(httpClient)
     private val googleClients5Client = GoogleClients5ApiClient(httpClient)
+    private val googleMobileHtmlClient = GoogleMobileHtmlApiClient(httpClient)
     private val googleGtxClient = GoogleGtxApiClient(httpClient)
     private val lingvaClient = LingvaApiClient(httpClient)
     private val myMemoryClient = MyMemoryApiClient(httpClient)
@@ -54,6 +57,7 @@ class MultiEngineTranslationProvider(
     private val allClients: List<BatchTranslationApiClient> = listOf(
         edgeClient,
         googleClients5Client,
+        googleMobileHtmlClient,
         googleGtxClient,
         lingvaClient,
         myMemoryClient,
@@ -78,7 +82,6 @@ class MultiEngineTranslationProvider(
         val normalizedSrc = sourceLang.ifBlank { "auto" }
         val normalizedTarget = targetLang.ifBlank { "vi" }
 
-        // Trùng ngôn ngữ nguồn & đích -> giữ nguyên tức thì
         if (!normalizedSrc.equals("auto", ignoreCase = true) &&
             normalizedSrc.substringBefore("-").equals(normalizedTarget.substringBefore("-"), ignoreCase = true)
         ) {
@@ -89,15 +92,14 @@ class MultiEngineTranslationProvider(
         val config = configProvider()
         val dictionary = dictionaryRepository.getCompiledDictionary()
 
-        // CHẾ ĐỘ 1: CHỈ DÙNG TỪ ĐIỂN NGOÀI (0 API · OFFLINE TỨC THÌ)
+        // CHẾ ĐỘ 1: CHỈ DÙNG TỪ ĐIỂN CỦA APP (0 API · OFFLINE TỨC THÌ)
         if (config.mode == TranslationMode.DICTIONARY_ONLY_OFFLINE) {
             if (dictionary == null || dictionary.size == 0) {
                 throw VietDubException.TranslationFailed(
-                    "Bạn đang bật chế độ dịch không cần API bằng từ điển ngoài nhưng chưa nạp tệp từ điển nào. " +
-                        "Hãy vào tab Cài đặt → Từ điển ngoài để chọn tệp (.txt / .tsv / .csv / .json) hoặc dán danh sách từ."
+                    "Chưa có dữ liệu từ điển. Hãy vào tab Cài đặt → Từ điển của app để tải gói Anh–Việt / Trung–Việt 1 chạm hoặc chọn tệp từ máy."
                 )
             }
-            onProgress(0, cues.size, "Đang dịch offline bằng từ điển ngoài (${dictionary.size} mục)...")
+            onProgress(0, cues.size, "Đang dịch tức thì bằng từ điển của app (${dictionary.size} mục)...")
             return@withContext ExternalDictionaryTranslator.translateCuesOffline(
                 cues = cues,
                 dictionary = dictionary,
@@ -105,7 +107,7 @@ class MultiEngineTranslationProvider(
             )
         }
 
-        // CHẾ ĐỘ 2 & 3: ĐA API SONG SONG HOẶC CHỈ GOOGLE DỊCH (KÈM ƯU TIÊN TỪ ĐIỂN NGOÀI)
+        // Tiền xử lý: khớp từ điển trước (0 ms) + khử trùng lặp câu giống nhau
         val sanitizedByIdx = cues.map { sanitizeSingleLine(it.originalText) }
         val translatedMap = ConcurrentHashMap<String, String>()
         var dictHitCueCount = 0
@@ -121,19 +123,18 @@ class MultiEngineTranslationProvider(
             }
         }
 
-        // Khử trùng lặp câu giống hệt nhau để không gọi API thừa
-        val uniqueNeedApi = LinkedHashSet<String>()
+        val uniqueNeedTranslate = LinkedHashSet<String>()
         for (line in sanitizedByIdx) {
             if (line.isNotBlank() && !translatedMap.containsKey(line)) {
-                uniqueNeedApi.add(line)
+                uniqueNeedTranslate.add(line)
             }
         }
 
-        if (uniqueNeedApi.isEmpty()) {
+        if (uniqueNeedTranslate.isEmpty()) {
             onProgress(
                 cues.size,
                 cues.size,
-                "Hoàn tất dịch tức thì ${cues.size} câu bằng từ điển ngoài (0 lần gọi API)."
+                "Hoàn tất dịch tức thì ${cues.size} câu bằng từ điển của app (0 lần gọi API)."
             )
             return@withContext cues.mapIndexed { i, cue ->
                 val translated = translatedMap[sanitizedByIdx[i]] ?: cue.originalText
@@ -141,16 +142,37 @@ class MultiEngineTranslationProvider(
             }
         }
 
+        val uniqueList = uniqueNeedTranslate.toList()
+
+        // CHẾ ĐỘ 2: GOOGLE DỊCH OFFLINE CHÍNH CHỦ (ML KIT · 0 GIỚI HẠN 429)
+        if (config.mode == TranslationMode.GOOGLE_OFFLINE_MLKIT) {
+            val offlineResults = mlKitOfflineTranslator.translateLinesOffline(
+                uniqueLines = uniqueList,
+                sourceLangHint = normalizedSrc,
+                targetLangCode = normalizedTarget,
+                onProgress = { doneUnique, totalUnique, msg ->
+                    val estDone = (dictHitCueCount + ((cues.size - dictHitCueCount).toLong() * doneUnique / totalUnique.coerceAtLeast(1)).toInt())
+                        .coerceIn(0, cues.size)
+                    onProgress(estDone, cues.size, msg)
+                },
+            )
+            translatedMap.putAll(offlineResults)
+            return@withContext cues.mapIndexed { i, cue ->
+                val translated = translatedMap[sanitizedByIdx[i]]?.trim().orEmpty()
+                cue.copy(translatedText = translated.ifBlank { cue.originalText })
+            }
+        }
+
+        // CHẾ ĐỘ 3 & 4: ĐA API SONG SONG / GOOGLE ONLINE XOAY CỔNG (+ TỰ CỨU BẰNG GOOGLE OFFLINE KHI BỊ 429 TOÀN BỘ)
         val activeEngines = resolveActiveEngines(config, normalizedSrc, normalizedTarget)
         val engineCount = activeEngines.size
         val maxConcurrency = when {
-            config.mode == TranslationMode.SINGLE_GOOGLE_FREE -> 3
-            engineCount >= 3 -> 6
+            config.mode == TranslationMode.SINGLE_GOOGLE_FREE -> 2
+            engineCount >= 3 -> 5
             engineCount == 2 -> 4
-            else -> 3
+            else -> 2
         }
 
-        val uniqueList = uniqueNeedApi.toList()
         val batches = createSmartBatches(uniqueList, activeEngines)
         val completedUnique = AtomicInteger(0)
         val totalUnique = uniqueList.size
@@ -164,31 +186,57 @@ class MultiEngineTranslationProvider(
             "Đang dịch bằng $engineLabel$dictSuffix..."
         )
 
-        coroutineScope {
-            batches.map { batch ->
-                async {
-                    semaphore.withPermit {
-                        currentCoroutineContext().ensureActive()
-                        val (usedLabel, results) = translateBatchWithFailover(
-                            lines = batch,
-                            engines = activeEngines,
-                            sourceLang = normalizedSrc,
-                            targetLang = normalizedTarget,
-                        )
-                        for (i in batch.indices) {
-                            translatedMap[batch[i]] = results.getOrElse(i) { batch[i] }.ifBlank { batch[i] }
+        try {
+            coroutineScope {
+                batches.map { batch ->
+                    async {
+                        semaphore.withPermit {
+                            currentCoroutineContext().ensureActive()
+                            val (usedLabel, results) = translateBatchWithFailover(
+                                lines = batch,
+                                engines = activeEngines,
+                                sourceLang = normalizedSrc,
+                                targetLang = normalizedTarget,
+                            )
+                            for (i in batch.indices) {
+                                translatedMap[batch[i]] = results.getOrElse(i) { batch[i] }.ifBlank { batch[i] }
+                            }
+                            val doneUnique = completedUnique.addAndGet(batch.size)
+                            val estDoneCues = (dictHitCueCount + ((cues.size - dictHitCueCount).toLong() * doneUnique / totalUnique).toInt())
+                                .coerceIn(0, cues.size)
+                            onProgress(
+                                estDoneCues,
+                                cues.size,
+                                "Đang dịch $estDoneCues/${cues.size} câu ($engineLabel · $usedLabel)$dictSuffix..."
+                            )
                         }
-                        val doneUnique = completedUnique.addAndGet(batch.size)
-                        val estDoneCues = (dictHitCueCount + ((cues.size - dictHitCueCount).toLong() * doneUnique / totalUnique).toInt())
-                            .coerceIn(0, cues.size)
-                        onProgress(
-                            estDoneCues,
-                            cues.size,
-                            "Đang dịch $estDoneCues/${cues.size} câu ($engineLabel · $usedLabel)$dictSuffix..."
-                        )
                     }
-                }
-            }.awaitAll()
+                }.awaitAll()
+            }
+        } catch (rateErr: VietDubException.RateLimited) {
+            // Lưới an toàn chống 429: các câu chưa dịch được tự động chuyển sang Google Dịch Offline (ML Kit)
+            val remainingLines = uniqueList.filter { !translatedMap.containsKey(it) }
+            if (remainingLines.isNotEmpty()) {
+                onProgress(
+                    dictHitCueCount + (uniqueList.size - remainingLines.size),
+                    cues.size,
+                    "API online bị giới hạn 429 — tự chuyển ${remainingLines.size} câu còn lại sang Google Dịch Offline..."
+                )
+                val fallbackMap = runCatching {
+                    mlKitOfflineTranslator.translateLinesOffline(
+                        uniqueLines = remainingLines,
+                        sourceLangHint = normalizedSrc,
+                        targetLangCode = normalizedTarget,
+                        onProgress = { doneFallback, totalFallback, msg ->
+                            val alreadyDone = uniqueList.size - remainingLines.size + doneFallback
+                            val est = (dictHitCueCount + ((cues.size - dictHitCueCount).toLong() * alreadyDone / totalUnique).toInt())
+                                .coerceIn(0, cues.size)
+                            onProgress(est, cues.size, msg)
+                        },
+                    )
+                }.getOrElse { throw rateErr }
+                translatedMap.putAll(fallbackMap)
+            }
         }
 
         cues.mapIndexed { i, cue ->
@@ -204,7 +252,8 @@ class MultiEngineTranslationProvider(
         targetLang: String,
     ): List<BatchTranslationApiClient> {
         if (config.mode == TranslationMode.SINGLE_GOOGLE_FREE) {
-            return listOf(googleGtxClient)
+            // Xoay vòng cả 3 cổng chính chủ Google (Clients5, Mobile /m, GTX 3 tên miền) để tránh bị 429 một chỗ
+            return listOf(googleClients5Client, googleGtxClient, googleMobileHtmlClient)
         }
 
         val enabled = config.enabledEngineIds
@@ -227,6 +276,11 @@ class MultiEngineTranslationProvider(
             googleGtxClient.supportsLanguagePair(sourceLang, targetLang)
         ) {
             selected.add(googleGtxClient)
+        }
+        if (TranslationApiEngine.GOOGLE_MOBILE_WEB.id in enabled &&
+            googleMobileHtmlClient.supportsLanguagePair(sourceLang, targetLang)
+        ) {
+            selected.add(googleMobileHtmlClient)
         }
         if (TranslationApiEngine.LINGVA.id in enabled &&
             lingvaClient.supportsLanguagePair(sourceLang, targetLang)
@@ -254,7 +308,6 @@ class MultiEngineTranslationProvider(
         val now = System.currentTimeMillis()
         val startOffset = Math.floorMod(roundRobinCounter.getAndIncrement(), engines.size)
 
-        // Xếp thứ tự: ưu tiên engine không bị cooldown trước, vòng tròn chia đều tải
         val ordered = ArrayList<BatchTranslationApiClient>(engines.size)
         val cooledDown = ArrayList<BatchTranslationApiClient>()
         for (i in engines.indices) {
@@ -273,7 +326,6 @@ class MultiEngineTranslationProvider(
 
         for (engine in ordered) {
             currentCoroutineContext().ensureActive()
-            // Nếu lô lớn hơn giới hạn riêng của engine (ví dụ MyMemory tối đa 420 ký tự), chia nhỏ cục bộ cho engine đó
             try {
                 val res = translateRespectingEngineLimits(engine, lines, sourceLang, targetLang)
                 return engine.shortLabel to res
@@ -292,11 +344,11 @@ class MultiEngineTranslationProvider(
 
         if (anyRateLimited) {
             throw VietDubException.RateLimited(
-                "Tất cả API dịch đang tạm giới hạn tần suất từ mạng hiện tại. Hãy đợi 1 phút hoặc chuyển sang chế độ Từ điển ngoài offline."
+                "Các API dịch online đang tạm giới hạn tần suất (429). Hãy chuyển sang Google Offline (ML Kit) hoặc Từ điển của app để dịch không giới hạn."
             )
         }
         throw VietDubException.TranslationFailed(
-            lastError?.message ?: "Không kết nối được tới các API dịch. Hãy kiểm tra Wi-Fi/4G hoặc dùng Từ điển ngoài.",
+            lastError?.message ?: "Không kết nối được tới các API dịch. Hãy kiểm tra mạng hoặc chuyển sang Google Offline.",
             lastError,
         )
     }
@@ -333,9 +385,9 @@ class MultiEngineTranslationProvider(
         lines: List<String>,
         engines: List<BatchTranslationApiClient>,
     ): List<List<String>> {
-        // Lô vừa phải (~16 câu / ~1500 ký tự) để nhiều API song song nhận việc đều và phản hồi nhanh ngay từ giây đầu tiên
-        val targetMaxLines = if (engines.size >= 2) 16 else 22
-        val targetMaxChars = if (engines.size >= 2) 1500 else 2000
+        // Gom lô lớn hơn (~28 câu / ~2.600 ký tự) giúp giảm 60% số lần gọi HTTP -> tránh kích hoạt giới hạn 429
+        val targetMaxLines = if (engines.size >= 2) 28 else 34
+        val targetMaxChars = if (engines.size >= 2) 2600 else 3200
 
         val batches = mutableListOf<List<String>>()
         var current = mutableListOf<String>()

@@ -66,6 +66,7 @@ import com.example.domain.model.VoiceOption
 import com.example.ui.components.SectionHeader
 import com.example.ui.components.StatusPill
 import com.example.ui.components.TonalFlatCard
+import com.example.ui.components.TonalSegmentedGrid
 import com.example.ui.components.TonalSegmentedRow
 import com.example.ui.state.VietDubUiState
 import com.example.ui.theme.VietDubAccent
@@ -210,6 +211,7 @@ fun HomeScreen(
                 translationMode = uiState.settings.translationMode,
                 enabledApiCount = uiState.settings.enabledTranslationEngines.size,
                 dictionaryEntryCount = uiState.dictionaryStats.entryCount,
+                downloadedOfflineLangCount = uiState.offlineGoogleModel.downloadedLangCodes.size,
                 onSelectSourceLang = onSelectSourceLang,
                 onSelectTargetLang = onSelectTargetLang,
                 onSelectTranslationMode = onSelectTranslationMode,
@@ -486,24 +488,30 @@ private fun LanguageSelectorCard(
     translationMode: TranslationMode,
     enabledApiCount: Int,
     dictionaryEntryCount: Int,
+    downloadedOfflineLangCount: Int,
     onSelectSourceLang: (String) -> Unit,
     onSelectTargetLang: (String) -> Unit,
     onSelectTranslationMode: (TranslationMode) -> Unit,
     onOpenDictionarySettings: () -> Unit,
 ) {
     val subtitle = when (translationMode) {
-        TranslationMode.MULTI_API_FAST -> if (dictionaryEntryCount > 0) {
-            "Đa API song song ($enabledApiCount API) + Từ điển ngoài ($dictionaryEntryCount mục)"
+        TranslationMode.GOOGLE_OFFLINE_MLKIT -> if (downloadedOfflineLangCount >= 2) {
+            "Google Dịch Offline (ML Kit) · Đã sẵn sàng trên máy, không giới hạn 429"
         } else {
-            "Đa API song song ($enabledApiCount API miễn phí) · Giữ chuẩn mốc thời gian"
+            "Google Dịch Offline (ML Kit) · Tự tải gói ~30 MB 1 lần, dịch không giới hạn"
+        }
+        TranslationMode.MULTI_API_FAST -> if (dictionaryEntryCount > 0) {
+            "Đa API song song ($enabledApiCount API xoay cổng) + Từ điển app ($dictionaryEntryCount mục)"
+        } else {
+            "Đa API song song ($enabledApiCount API miễn phí) · Tự dự phòng Offline khi gặp 429"
         }
         TranslationMode.DICTIONARY_ONLY_OFFLINE -> if (dictionaryEntryCount > 0) {
-            "Dịch offline 0 API bằng từ điển ngoài ($dictionaryEntryCount mục)"
+            "Dịch offline 0 API bằng từ điển của app ($dictionaryEntryCount mục)"
         } else {
-            "Chế độ Từ điển ngoài (0 API) · Chưa nạp tệp từ điển"
+            "Chế độ Từ điển (0 API) · Mở Cài đặt để khôi phục hoặc tải kho từ điển"
         }
         TranslationMode.SINGLE_GOOGLE_FREE ->
-            "Google Dịch miễn phí · Giữ chuẩn mốc thời gian từng câu"
+            "Google Dịch online (xoay 3 cổng chống 429) · Giữ chuẩn mốc thời gian"
     }
 
     TonalFlatCard {
@@ -543,14 +551,20 @@ private fun LanguageSelectorCard(
             )
         }
 
-        TonalSegmentedRow(
-            options = TranslationMode.entries.map { it.name to it.shortLabel },
+        TonalSegmentedGrid(
+            options = listOf(
+                TranslationMode.GOOGLE_OFFLINE_MLKIT.name to "G-Offline (0 giới hạn)",
+                TranslationMode.MULTI_API_FAST.name to "Đa API (Nhanh)",
+                TranslationMode.DICTIONARY_ONLY_OFFLINE.name to "Từ điển (0 API)",
+                TranslationMode.SINGLE_GOOGLE_FREE.name to "Google Online",
+            ),
             selectedKey = translationMode.name,
             onSelect = { key -> onSelectTranslationMode(TranslationMode.valueOf(key)) },
+            columns = 2,
             testTagPrefix = "home_translation_mode",
         )
 
-        if (translationMode == TranslationMode.DICTIONARY_ONLY_OFFLINE && dictionaryEntryCount == 0) {
+        if (translationMode == TranslationMode.DICTIONARY_ONLY_OFFLINE && dictionaryEntryCount < 500) {
             OutlinedButton(
                 onClick = onOpenDictionarySettings,
                 modifier = Modifier
@@ -558,13 +572,19 @@ private fun LanguageSelectorCard(
                     .heightIn(min = 48.dp)
                     .testTag("home_open_dictionary_settings_button"),
                 shape = RoundedCornerShape(10.dp),
-                border = BorderStroke(1.dp, VietDubWarning),
+                border = BorderStroke(1.dp, VietDubCyan),
                 colors = ButtonDefaults.outlinedButtonColors(
                     containerColor = VietDubSurface2,
-                    contentColor = VietDubWarning,
+                    contentColor = VietDubCyan,
                 ),
             ) {
-                Text("Nạp tệp từ điển ngoài trong Cài đặt")
+                Text(
+                    if (dictionaryEntryCount == 0) {
+                        "Tải kho từ điển của app trong Cài đặt"
+                    } else {
+                        "Tải thêm kho từ điển 109K / VietPhrase trong Cài đặt"
+                    }
+                )
             }
         }
     }
