@@ -1,12 +1,23 @@
 package com.example
 
 import com.example.data.subtitle.SubtitleCueMerger
+import com.example.data.tts.SpeakerDetector
 import com.example.data.tts.TtsTextSanitizer
 import com.example.domain.model.SubtitleCue
+import com.example.domain.model.VoiceOption
+import com.example.domain.model.VoiceProviderType
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotEquals
 import org.junit.Test
 
 class TtsAndMergerTest {
+
+    private val sampleVoices = listOf(
+        VoiceOption("v_nam_1", "Nam chuẩn", "vi-VN", VoiceProviderType.ANDROID_SYSTEM_TTS, true, "Offline", 1.0f),
+        VoiceOption("v_nu_1", "Nữ chuẩn", "vi-VN", VoiceProviderType.ANDROID_SYSTEM_TTS, true, "Offline", 1.0f),
+        VoiceOption("v_nam_2", "Nam trầm", "vi-VN", VoiceProviderType.ANDROID_SYSTEM_TTS, true, "Offline", 0.84f),
+        VoiceOption("v_nu_2", "Nữ trẻ", "vi-VN", VoiceProviderType.ANDROID_SYSTEM_TTS, true, "Offline", 1.15f),
+    )
 
     @Test
     fun sanitize_stripsLeadingBulletsAndDialogueDashes() {
@@ -66,5 +77,92 @@ class TtsAndMergerTest {
         assertEquals(2, merged.size)
         assertEquals(manual[0].originalText, merged[0].originalText)
         assertEquals(manual[1].originalText, merged[1].originalText)
+    }
+
+    @Test
+    fun speakerDetector_detectsNamedCharactersAndAssignsDistinctVoices() {
+        val cues = listOf(
+            SubtitleCue(1, 0L, 2000L, "Nam: Hello", "Nam: Xin chào"),
+            SubtitleCue(2, 2100L, 4000L, "Lan: Hi there", "[Lan] Chào bạn"),
+            SubtitleCue(3, 4100L, 6000L, "Nam: How are you?", "Nam: Bạn khỏe không?"),
+        )
+
+        val (assigned, roles) = SpeakerDetector.assignCharacters(cues, sampleVoices, "v_nam_1")
+
+        assertEquals(2, roles.size)
+        assertEquals("Nam", roles[0].name)
+        assertEquals("Lan", roles[1].name)
+        assertNotEquals(roles[0].voiceId, roles[1].voiceId)
+        assertEquals(roles[0].id, assigned[0].speakerId)
+        assertEquals(roles[1].id, assigned[1].speakerId)
+        assertEquals(roles[0].id, assigned[2].speakerId)
+    }
+
+    @Test
+    fun speakerDetector_stripsSpeakerPrefixWithoutTouchingTimestampsOrUrls() {
+        assertEquals("Xin chào", SpeakerDetector.stripSpeakerLabelForSpeech("Nam: Xin chào"))
+        assertEquals("Đi thôi nào", SpeakerDetector.stripSpeakerLabelForSpeech("[Lan] Đi thôi nào"))
+        assertEquals("12:30 bắt đầu", SpeakerDetector.stripSpeakerLabelForSpeech("12:30 bắt đầu"))
+        assertEquals("https://youtube.com", SpeakerDetector.stripSpeakerLabelForSpeech("https://youtube.com"))
+    }
+
+    @Test
+    fun speakerDetector_detectsDialogueDashesIntoTwoAlternatingRoles() {
+        val cues = listOf(
+            SubtitleCue(1, 0L, 2000L, "- Bạn đi đâu thế?", "- Bạn đi đâu thế?"),
+            SubtitleCue(2, 2100L, 4000L, "- Tôi ra ngoài chút.", "- Tôi ra ngoài chút."),
+            SubtitleCue(3, 4100L, 6000L, "- Về sớm nhé.", "- Về sớm nhé."),
+        )
+
+        val (assigned, roles) = SpeakerDetector.assignCharacters(cues, sampleVoices, "v_nam_1")
+
+        assertEquals(2, roles.size)
+        assertNotEquals(roles[0].voiceId, roles[1].voiceId)
+        assertEquals(roles[0].id, assigned[0].speakerId)
+        assertEquals(roles[1].id, assigned[1].speakerId)
+        assertEquals(roles[0].id, assigned[2].speakerId)
+    }
+
+    @Test
+    fun parser_parsesTtmlXmlSubtitles() {
+        val ttml = """
+            <?xml version="1.0" encoding="utf-8"?>
+            <tt xml:lang="en"><body><div>
+                <p begin="00:00:01.200" end="00:00:03.500">Hello world</p>
+                <p begin="4.0s" dur="2.5s">Second line</p>
+            </div></body></tt>
+        """.trimIndent()
+
+        val cues = com.example.data.subtitle.SrtVttParser.parseSubtitleContent(ttml)
+
+        assertEquals(2, cues.size)
+        assertEquals(1200L, cues[0].startMs)
+        assertEquals(3500L, cues[0].endMs)
+        assertEquals("Hello world", cues[0].originalText)
+        assertEquals(4000L, cues[1].startMs)
+        assertEquals(6500L, cues[1].endMs)
+        assertEquals("Second line", cues[1].originalText)
+    }
+
+    @Test
+    fun parser_parsesTwoLineYouTubePastedTranscript() {
+        val pasted = """
+            0:00
+            Xin chào các bạn
+            0:04
+            Hôm nay chúng ta sẽ thử tính năng mới
+            0:09
+            Cảm ơn đã xem
+        """.trimIndent()
+
+        val cues = com.example.data.subtitle.SrtVttParser.parseSubtitleContent(pasted)
+
+        assertEquals(3, cues.size)
+        assertEquals(0L, cues[0].startMs)
+        assertEquals("Xin chào các bạn", cues[0].originalText)
+        assertEquals(4000L, cues[1].startMs)
+        assertEquals("Hôm nay chúng ta sẽ thử tính năng mới", cues[1].originalText)
+        assertEquals(9000L, cues[2].startMs)
+        assertEquals("Cảm ơn đã xem", cues[2].originalText)
     }
 }

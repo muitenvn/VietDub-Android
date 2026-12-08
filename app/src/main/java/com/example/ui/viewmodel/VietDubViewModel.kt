@@ -15,11 +15,16 @@ import com.example.data.subtitle.YouTubeInnerTubeExtractor
 import com.example.data.subtitle.YoutubeDlSubtitleExtractor
 import com.example.data.translation.FreeGoogleTranslationProvider
 import com.example.data.tts.AndroidSystemTtsProvider
+import com.example.data.tts.CompositeTtsProvider
+import com.example.data.tts.GoogleTranslateTtsProvider
+import com.example.data.tts.SpeakerDetector
 import com.example.data.tts.TtsTextSanitizer
+import com.example.domain.model.CharacterRole
 import com.example.domain.model.DubbedAudioSegment
 import com.example.domain.model.InputSourceTab
 import com.example.domain.model.ResultDisplayMode
 import com.example.domain.model.SrtExportMode
+import com.example.domain.model.SubtitleCue
 import com.example.domain.model.VideoMetadata
 import com.example.domain.model.VietDubException
 import com.example.domain.model.VoiceOption
@@ -216,7 +221,7 @@ class VietDubViewModel(
         val state = _uiState.value
         if (state.isPreviewingVoice) {
             ttsProvider.stopPreview()
-            _uiState.update { it.copy(isPreviewingVoice = false) }
+            _uiState.update { it.copy(isPreviewingVoice = false, previewingVoiceId = null) }
             return
         }
         val selectedVoice = state.availableVoices.firstOrNull {
@@ -225,15 +230,178 @@ class VietDubViewModel(
 
         if (selectedVoice == null) {
             _uiState.update {
-                it.copy(snackbarMessage = "Máy chưa có giọng đọc tiếng Việt Android TTS. Hãy kiểm tra trong Cài đặt hệ thống.")
+                it.copy(snackbarMessage = "Máy chưa có giọng đọc tiếng Việt. Hãy kiểm tra cài đặt Text-to-Speech trên máy.")
             }
             return
         }
 
-        val sample = "Xin chào! Đây là giọng đọc thử của VietDub chạy trực tiếp trên điện thoại Android."
-        _uiState.update { it.copy(isPreviewingVoice = true) }
-        ttsProvider.previewVoice(selectedVoice, sample) { speaking ->
-            _uiState.update { it.copy(isPreviewingVoice = speaking) }
+        previewSpecificVoice(selectedVoice)
+    }
+
+    fun previewSpecificVoice(voice: VoiceOption) {
+        val state = _uiState.value
+        if (state.isPreviewingVoice && state.previewingVoiceId == voice.id) {
+            ttsProvider.stopPreview()
+            _uiState.update { it.copy(isPreviewingVoice = false, previewingVoiceId = null) }
+            return
+        }
+        if (!voice.isAvailableNow) {
+            _uiState.update { it.copy(snackbarMessage = "Giọng ${voice.name} chưa sẵn sàng trên thiết bị này.") }
+            return
+        }
+        val sample = "Xin chào! Đây là giọng ${voice.name.substringBefore(" (")} trên VietDub."
+        _uiState.update { it.copy(isPreviewingVoice = true, previewingVoiceId = voice.id) }
+        ttsProvider.previewVoice(voice, sample) { speaking ->
+            _uiState.update { cur ->
+                if (!speaking && cur.previewingVoiceId == voice.id) {
+                    cur.copy(isPreviewingVoice = false, previewingVoiceId = null)
+                } else if (speaking) {
+                    cur.copy(isPreviewingVoice = true, previewingVoiceId = voice.id)
+                } else {
+                    cur
+                }
+            }
+        }
+    }
+
+    fun addCharacterRole() {
+        _uiState.update { state ->
+            val currentRoles = state.result.characters
+            if (currentRoles.size >= SpeakerDetector.MAX_CHARACTERS) {
+                return@update state.copy(
+                    snackbarMessage = "Tối đa ${SpeakerDetector.MAX_CHARACTERS} nhân vật cho mỗi video."
+                )
+            }
+            val nextIdx = currentRoles.size
+            val usedVoices = currentRoles.map { it.voiceId }.toSet()
+            val fallbackVoiceId = state.settings.selectedVoiceId
+            val nextVoiceId = SpeakerDetector.pickDistinctVoiceId(
+                roleIndex = nextIdx,
+                availableVoices = state.availableVoices,
+                usedVoiceIds = usedVoices,
+                fallbackVoiceId = fallbackVoiceId,
+            )
+            var candidateNum = nextIdx + 1
+            val existingIds = currentRoles.map { it.id }.toSet()
+            while ("char_$candidateNum" in existingIds) {
+                candidateNum++
+            }
+            val newRole = CharacterRole(
+                id = "char_$candidateNum",
+                name = "Nhân vật $candidateNum",
+                voiceId = nextVoiceId,
+                colorIndex = nextIdx % SpeakerDetector.MAX_CHARACTERS,
+            )
+            state.copy(
+                result = state.result.copy(characters = currentRoles + newRole),
+                snackbarMessage = "Đã thêm ${newRole.name} với giọng riêng. Bấm vào thẻ tên trên từng câu để đổi vai.",
+            )
+        }
+    }
+
+    fun removeCharacterRole(roleId: String) {
+        _uiState.update { state ->
+            val currentRoles = state.result.characters
+            if (currentRoles.size <= 1) return@update state
+            val remaining = currentRoles.filterNot { it.id == roleId }
+            val fallbackRoleId = remaining.first().id
+            val updatedCues = state.result.cues.map { cue ->
+                if (cue.speakerId == roleId) cue.copy(speakerId = fallbackRoleId) else cue
+            }
+            state.copy(
+                result = state.result.copy(
+                    characters = remaining,
+                    cues = updatedCues,
+                )
+            )
+        }
+    }
+
+    fun setCharacterVoice(roleId: String, voiceId: String) {
+        _uiState.update { state ->
+            val updatedRoles = state.result.characters.map { role ->
+                if (role.id == roleId) role.copy(voiceId = voiceId) else role
+            }
+            state.copy(result = state.result.copy(characters = updatedRoles))
+        }
+    }
+
+    fun cycleCueSpeaker(cueIndex: Int) {
+        _uiState.update { state ->
+            var roles = state.result.characters
+            if (roles.isEmpty()) {
+                roles = listOf(
+                    CharacterRole(
+                        id = SubtitleCue.DEFAULT_SPEAKER_ID,
+                        name = "Nhân vật 1",
+                        voiceId = state.settings.selectedVoiceId,
+                        colorIndex = 0,
+                    )
+                )
+            }
+            // Nếu mới có 1 nhân vật và người dùng bấm đổi vai trên câu thoại -> tự tạo nhanh Nhân vật 2 với giọng khác
+            if (roles.size == 1) {
+                val role1 = roles.first()
+                val voice2 = SpeakerDetector.pickDistinctVoiceId(
+                    roleIndex = 1,
+                    availableVoices = state.availableVoices,
+                    usedVoiceIds = setOf(role1.voiceId),
+                    fallbackVoiceId = role1.voiceId,
+                )
+                roles = roles + CharacterRole(
+                    id = "char_2",
+                    name = "Nhân vật 2",
+                    voiceId = voice2,
+                    colorIndex = 1,
+                )
+            }
+            val updatedCues = state.result.cues.map { cue ->
+                if (cue.index == cueIndex) {
+                    val curPos = roles.indexOfFirst { it.id == cue.speakerId }
+                    val nextRole = roles[(curPos + 1) % roles.size]
+                    cue.copy(speakerId = nextRole.id)
+                } else {
+                    cue
+                }
+            }
+            state.copy(
+                result = state.result.copy(
+                    characters = roles,
+                    cues = updatedCues,
+                )
+            )
+        }
+    }
+
+    fun autoSplitDialogueAlternating() {
+        _uiState.update { state ->
+            if (state.result.cues.isEmpty()) return@update state
+            var roles = state.result.characters
+            if (roles.size < 2) {
+                val firstVoice = roles.firstOrNull()?.voiceId ?: state.settings.selectedVoiceId
+                val secondVoice = SpeakerDetector.pickDistinctVoiceId(
+                    roleIndex = 1,
+                    availableVoices = state.availableVoices,
+                    usedVoiceIds = setOf(firstVoice),
+                    fallbackVoiceId = firstVoice,
+                )
+                roles = listOf(
+                    roles.firstOrNull() ?: CharacterRole("char_1", "Nhân vật 1", firstVoice, 0),
+                    CharacterRole("char_2", "Nhân vật 2", secondVoice, 1),
+                )
+            }
+            val r1 = roles[0].id
+            val r2 = roles[1].id
+            val updatedCues = state.result.cues.mapIndexed { idx, cue ->
+                cue.copy(speakerId = if (idx % 2 == 0) r1 else r2)
+            }
+            state.copy(
+                result = state.result.copy(
+                    characters = roles,
+                    cues = updatedCues,
+                ),
+                snackbarMessage = "Đã chia xen kẽ 2 nhân vật (${roles[0].name} & ${roles[1].name}) cho ${updatedCues.size} câu.",
+            )
         }
     }
 
@@ -370,21 +538,27 @@ class VietDubViewModel(
                 )
 
                 _uiState.update { s ->
+                    val (assignedCues, detectedRoles) = SpeakerDetector.assignCharacters(
+                        cues = translatedCues,
+                        availableVoices = s.availableVoices,
+                        defaultVoiceId = s.settings.selectedVoiceId,
+                    )
                     s.copy(
                         currentTab = AppTab.RESULT,
                         processing = ProcessingUiState(
                             isRunning = false,
                             currentStep = null,
                             completedSteps = ProcessingStep.entries.toSet(),
-                            statusMessage = "Hoàn tất dịch ${translatedCues.size} câu phụ đề.",
+                            statusMessage = "Hoàn tất dịch ${assignedCues.size} câu phụ đề.",
                             activeExtractorLabel = extracted.extractorUsed,
                             sourceSummary = extracted.metadata.title,
-                            translatedCount = translatedCues.size,
-                            totalCount = translatedCues.size,
+                            translatedCount = assignedCues.size,
+                            totalCount = assignedCues.size,
                         ),
                         result = ResultUiState(
                             metadata = extracted.metadata,
-                            cues = translatedCues,
+                            cues = assignedCues,
+                            characters = detectedRoles,
                             extractorUsed = extracted.extractorUsed,
                             displayMode = ResultDisplayMode.BILINGUAL,
                             exportMode = s.settings.defaultExportMode,
@@ -481,21 +655,27 @@ class VietDubViewModel(
                 )
 
                 _uiState.update { s ->
+                    val (assignedCues, detectedRoles) = SpeakerDetector.assignCharacters(
+                        cues = translatedCues,
+                        availableVoices = s.availableVoices,
+                        defaultVoiceId = s.settings.selectedVoiceId,
+                    )
                     s.copy(
                         currentTab = AppTab.RESULT,
                         processing = ProcessingUiState(
                             isRunning = false,
                             currentStep = null,
                             completedSteps = ProcessingStep.entries.toSet(),
-                            statusMessage = "Hoàn tất dịch ${translatedCues.size} câu.",
+                            statusMessage = "Hoàn tất dịch ${assignedCues.size} câu.",
                             activeExtractorLabel = if (fileName != null) "Tệp $fileName" else "Dán bản chép lời",
                             sourceSummary = title,
-                            translatedCount = translatedCues.size,
-                            totalCount = translatedCues.size,
+                            translatedCount = assignedCues.size,
+                            totalCount = assignedCues.size,
                         ),
                         result = ResultUiState(
                             metadata = metadata,
-                            cues = translatedCues,
+                            cues = assignedCues,
+                            characters = detectedRoles,
                             extractorUsed = if (fileName != null) "Tệp cục bộ ($fileName)" else "Bản chép lời dán tay",
                             displayMode = ResultDisplayMode.BILINGUAL,
                             exportMode = s.settings.defaultExportMode,
@@ -707,17 +887,21 @@ class VietDubViewModel(
             return
         }
 
-        val selectedVoice = state.availableVoices.firstOrNull {
-            it.id == state.settings.selectedVoiceId && it.isAvailableNow
-        } ?: state.availableVoices.firstOrNull { it.isAvailableNow }
+        val voicesById = state.availableVoices.filter { it.isAvailableNow }.associateBy { it.id }
+        val defaultVoice = voicesById[state.settings.selectedVoiceId]
+            ?: state.availableVoices.firstOrNull { it.isAvailableNow }
             ?: VoiceOption(
                 id = AndroidSystemTtsProvider.DEFAULT_ANDROID_VOICE_ID,
-                name = "Giọng tiếng Việt mặc định (Android)",
+                name = "Nam chuẩn (Dẫn chuyện)",
                 languageTag = "vi-VN",
                 providerType = VoiceProviderType.ANDROID_SYSTEM_TTS,
                 isAvailableNow = true,
-                badge = "Miễn phí · Có sẵn",
+                badge = "Miễn phí · Offline",
             )
+        val roleById = result.characters.associateBy { it.id }
+        val voiceByRoleId: Map<String, VoiceOption> = result.characters.associate { role ->
+            role.id to (voicesById[role.voiceId] ?: defaultVoice)
+        }
 
         cancelDubbingInternal()
 
@@ -807,18 +991,23 @@ class VietDubViewModel(
                     val ttsDeferred = async(Dispatchers.IO) {
                         val ttsDir = File(workDir, "tts").apply { mkdirs() }
                         val list = ArrayList<DubbedAudioSegment>(cuesToDub.size)
-                        // Hiệu chuẩn tốc độ đọc thực tế của giọng Android bằng trung bình trượt (EMA)
-                        // giúp giảm mạnh số câu phải tổng hợp lại lần 2.
-                        var estimatedMsPerChar = 68f
+                        // Hiệu chuẩn tốc độ đọc thực tế riêng cho từng giọng nhân vật (EMA)
+                        val estimatedMsPerCharByVoice = HashMap<String, Float>()
 
                         for ((idx, cue) in cuesToDub.withIndex()) {
                             coroutineContext.ensureActive()
                             val rawText = cue.translatedText.ifBlank { cue.originalText }.trim()
-                            val textToSpeak = TtsTextSanitizer.sanitizeForSpeech(rawText)
+                            val withoutSpeakerPrefix = SpeakerDetector.stripSpeakerLabelForSpeech(rawText)
+                            val textToSpeak = TtsTextSanitizer.sanitizeForSpeech(withoutSpeakerPrefix)
                             if (textToSpeak.isBlank()) {
                                 ttsFrac = (idx + 1).toFloat() / cuesToDub.size.toFloat()
                                 continue
                             }
+
+                            val cueVoice = voiceByRoleId[cue.speakerId] ?: defaultVoice
+                            val roleName = roleById[cue.speakerId]?.name
+                            val supportsDynamicSpeed = cueVoice.providerType != VoiceProviderType.GOOGLE_TRANSLATE_FREE_ONLINE
+                            var estimatedMsPerChar = estimatedMsPerCharByVoice[cueVoice.id] ?: 68f
 
                             val wavOut = File(ttsDir, "cue_${cue.index}_${idx}.wav")
 
@@ -830,20 +1019,21 @@ class VietDubViewModel(
                                 cueDurationMs
                             }
 
-                            var targetRate = baseSpeed
-                            if (autoFitSpeed) {
+                            var targetRate = if (supportsDynamicSpeed) baseSpeed else 1.0f
+                            if (autoFitSpeed && supportsDynamicSpeed) {
                                 val est1xMs = (textToSpeak.length * estimatedMsPerChar).toLong() + 120L
                                 val neededRate = est1xMs.toFloat() / availableWindowMs.toFloat()
                                 targetRate = max(baseSpeed, neededRate).coerceIn(0.8f, 1.90f)
                             }
 
                             ttsFrac = idx.toFloat() / cuesToDub.size.toFloat()
+                            val speakerTag = if (roleById.size > 1 && !roleName.isNullOrBlank()) " · $roleName" else ""
                             updatePrepProgress(
-                                "Đang tạo giọng câu ${idx + 1}/${cuesToDub.size} (${String.format(java.util.Locale.US, "%.2fx", targetRate)})..."
+                                "Đang tạo giọng câu ${idx + 1}/${cuesToDub.size}$speakerTag (${String.format(java.util.Locale.US, "%.2fx", targetRate)})..."
                             )
                             var wavPath = ttsProvider.synthesizeToFile(
                                 text = textToSpeak,
-                                voice = selectedVoice,
+                                voice = cueVoice,
                                 speechRate = targetRate,
                                 outputFilePath = wavOut.absolutePath,
                             )
@@ -852,13 +1042,14 @@ class VietDubViewModel(
                             }
 
                             // Cập nhật hệ số ms/ký tự thực tế và chỉ tổng hợp lại khi thực sự vượt khung đáng kể
-                            if (autoFitSpeed) {
+                            if (autoFitSpeed && supportsDynamicSpeed) {
                                 val actualMs = readWavDurationMs(File(wavPath))
                                 if (actualMs > 180L && textToSpeak.length >= 6) {
                                     val observed1xMsPerChar =
                                         ((actualMs - 110L).coerceAtLeast(80L) * targetRate) / textToSpeak.length.toFloat()
                                     val clampedObserved = observed1xMsPerChar.coerceIn(35f, 130f)
                                     estimatedMsPerChar = (estimatedMsPerChar * 0.70f) + (clampedObserved * 0.30f)
+                                    estimatedMsPerCharByVoice[cueVoice.id] = estimatedMsPerChar
                                 }
                                 if (targetRate < 1.92f && actualMs > (availableWindowMs * 1.16f).toLong()) {
                                     val ratio = actualMs.toFloat() / availableWindowMs.toFloat()
@@ -866,7 +1057,7 @@ class VietDubViewModel(
                                     if (adjustedRate > targetRate + 0.10f) {
                                         val retriedPath = ttsProvider.synthesizeToFile(
                                             text = textToSpeak,
-                                            voice = selectedVoice,
+                                            voice = cueVoice,
                                             speechRate = adjustedRate,
                                             outputFilePath = wavOut.absolutePath,
                                         )
@@ -1182,11 +1373,15 @@ class VietDubViewModel(
                         youtubeDlExtractor = ytDlp,
                         preferYoutubeDlForYouTubeProvider = { preferYtDlpCache },
                     )
+                    val androidTts = AndroidSystemTtsProvider(context)
+                    val googleOnlineTts = GoogleTranslateTtsProvider(context, httpClient)
+                    val compositeTts = CompositeTtsProvider(androidTts, googleOnlineTts)
+
                     val vm = VietDubViewModel(
                         subtitleExtractor = compositeExtractor,
                         speechToTextProvider = PendingOfflineSttProvider(),
                         translationProvider = FreeGoogleTranslationProvider(httpClient),
-                        ttsProvider = AndroidSystemTtsProvider(context),
+                        ttsProvider = compositeTts,
                         mediaMuxer = AndroidNativeMediaMuxer(),
                         settingsRepository = settingsRepo,
                         srtFileExporter = SrtFileExporter(context),

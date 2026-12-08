@@ -6,6 +6,18 @@ data class SubtitleCue(
     val endMs: Long,
     val originalText: String,
     val translatedText: String = "",
+    val speakerId: String = DEFAULT_SPEAKER_ID,
+) {
+    companion object {
+        const val DEFAULT_SPEAKER_ID = "char_1"
+    }
+}
+
+data class CharacterRole(
+    val id: String,
+    val name: String,
+    val voiceId: String,
+    val colorIndex: Int = 0,
 )
 
 data class SubtitleTrackInfo(
@@ -69,6 +81,7 @@ object SupportedLanguages {
 
 enum class VoiceProviderType {
     ANDROID_SYSTEM_TTS,
+    GOOGLE_TRANSLATE_FREE_ONLINE,
     FREE_ONLINE_EDGE_STAGE2,
     PAID_OPTIONAL_STAGE5,
 }
@@ -80,6 +93,8 @@ data class VoiceOption(
     val providerType: VoiceProviderType,
     val isAvailableNow: Boolean,
     val badge: String,
+    val pitch: Float = 1.0f,
+    val nativeVoiceKey: String? = null,
 )
 
 enum class SrtExportMode {

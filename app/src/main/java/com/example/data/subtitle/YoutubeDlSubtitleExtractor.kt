@@ -75,10 +75,9 @@ class YoutubeDlSubtitleExtractor(
         val videoId = infoJson.optString("id").takeIf { it.isNotBlank() }
         val httpHeaders = parseHttpHeaders(infoJson.optJSONObject("http_headers"))
 
-        // Đảo thứ tự ưu tiên: automatic_captions (bản chép lời) trước subtitles (phụ đề thủ công)
-        val autoTracks = extractTrackCandidates(infoJson.optJSONObject("automatic_captions"), isAuto = true)
         val manualTracks = extractTrackCandidates(infoJson.optJSONObject("subtitles"), isAuto = false)
-        val allCandidates = autoTracks + manualTracks
+        val autoTracks = extractTrackCandidates(infoJson.optJSONObject("automatic_captions"), isAuto = true)
+        val allCandidates = manualTracks + autoTracks
 
         if (allCandidates.isEmpty()) {
             throw VietDubException.NoSubtitlesAvailable(
@@ -257,26 +256,42 @@ class YoutubeDlSubtitleExtractor(
         isAuto: Boolean,
         onStatus: (String) -> Unit,
     ): List<SubtitleCue> {
+        val isYouTube = YouTubeInnerTubeExtractor.extractVideoId(url) != null
+        val attempts = if (isYouTube) listOf(true, false) else listOf(false)
+        for (useCustomClients in attempts) {
+            val cues = runSingleSubtitleProcess(url, langCode, isAuto, useCustomClients, onStatus)
+            if (cues.isNotEmpty()) return cues
+        }
+        return emptyList()
+    }
+
+    private fun runSingleSubtitleProcess(
+        url: String,
+        langCode: String,
+        isAuto: Boolean,
+        useAntiBotClients: Boolean,
+        onStatus: (String) -> Unit,
+    ): List<SubtitleCue> {
         val tempDir = File(appContext.cacheDir, "ytdlp_subs/${UUID.randomUUID()}").apply { mkdirs() }
         val processId = "vd_sub_${UUID.randomUUID()}"
         activeProcessId.set(processId)
-        val isYouTube = YouTubeInnerTubeExtractor.extractVideoId(url) != null
         return try {
             onStatus("Đang trích xuất tệp phụ đề ($langCode) qua yt-dlp...")
             val request = YoutubeDLRequest(url).apply {
                 addOption("--skip-download")
                 addOption("--no-playlist")
-                if (isYouTube) addOption("--extractor-args", YT_ANTIBOT_EXTRACTOR_ARGS)
+                addOption("--socket-timeout", "20")
+                if (useAntiBotClients) addOption("--extractor-args", YT_ANTIBOT_EXTRACTOR_ARGS)
                 if (isAuto) addOption("--write-auto-subs") else addOption("--write-subs")
                 addOption("--sub-langs", langCode)
-                addOption("--sub-format", "srt/vtt/json3/best")
+                addOption("--sub-format", "json3/srt/vtt/srv3/ttml/best")
                 addOption("-o", "${tempDir.absolutePath}/sub.%(ext)s")
             }
             YoutubeDL.getInstance().execute(request, processId) { _, _, _ -> }
             val subFile = tempDir.listFiles()
                 ?.firstOrNull { file ->
                     val ext = file.extension.lowercase()
-                    ext in setOf("srt", "vtt", "json3", "ttml", "srv3", "xml")
+                    ext in setOf("json3", "srt", "vtt", "ttml", "srv3", "xml")
                 }
                 ?: return emptyList()
             SrtVttParser.parseSubtitleContent(subFile.readText(Charsets.UTF_8))
@@ -375,6 +390,6 @@ class YoutubeDlSubtitleExtractor(
 
     companion object {
         private const val MAX_FALLBACK_TRACKS = 4
-        private const val YT_ANTIBOT_EXTRACTOR_ARGS = "youtube:player_client=android_vr,tv_embedded,ios"
+        private const val YT_ANTIBOT_EXTRACTOR_ARGS = "youtube:player_client=android,ios,android_vr,tv_embedded"
     }
 }

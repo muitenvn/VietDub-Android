@@ -18,6 +18,7 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.max
@@ -53,15 +54,44 @@ class YouTubeInnerTubeExtractor(
         onStatus("Đang kết nối nhanh tới YouTube bằng mạng điện thoại...")
         currentCoroutineContext().ensureActive()
 
-        val visitorData = getOrFetchVisitorData(videoId)
+        var visitorData = getOrFetchVisitorData(videoId)
 
-        var playerJson: JSONObject? = null
+        var bestMetadataPlayer: JSONObject? = null
+        var firstDiscoveredTrack: SubtitleTrackInfo? = null
         var lastPlayabilityError: String? = null
 
-        // Thử các client nhanh & ổn định nhất trước (thường thành công ngay ở lần gọi đầu tiên ~0.5s)
+        // Thử lần lượt từng client và kiểm tra TẢI ĐƯỢC phụ đề thật sự (tránh dừng sớm khi 1 client trả timedtext rỗng 0 byte)
         val profiles = listOf(
             InnerTubeProfile(
+                name = "ANDROID",
+                clientIdHeader = "3",
+                version = "20.10.38",
+                userAgent = "com.google.android.youtube/20.10.38 (Linux; U; Android 14; en_US) gzip",
+                extraClientFields = mapOf(
+                    "osName" to "Android",
+                    "osVersion" to "14",
+                    "androidSdkVersion" to 34,
+                    "hl" to "en",
+                    "gl" to "US",
+                ),
+            ),
+            InnerTubeProfile(
+                name = "IOS",
+                clientIdHeader = "5",
+                version = "20.10.4",
+                userAgent = "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_1 like Mac OS X)",
+                extraClientFields = mapOf(
+                    "deviceMake" to "Apple",
+                    "deviceModel" to "iPhone16,2",
+                    "osName" to "iPhone",
+                    "osVersion" to "18.1.0.22B83",
+                    "hl" to "en",
+                    "gl" to "US",
+                ),
+            ),
+            InnerTubeProfile(
                 name = "ANDROID_VR",
+                clientIdHeader = "28",
                 version = "1.60.19",
                 userAgent = "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
                 extraClientFields = mapOf(
@@ -76,6 +106,7 @@ class YouTubeInnerTubeExtractor(
             ),
             InnerTubeProfile(
                 name = "TVHTML5_SIMPLY_EMBEDDED_PLAYER",
+                clientIdHeader = "85",
                 version = "2.0",
                 userAgent = "Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version",
                 extraClientFields = mapOf(
@@ -84,188 +115,135 @@ class YouTubeInnerTubeExtractor(
                 ),
                 embedUrl = "https://www.youtube.com/watch?v=$videoId",
             ),
-            InnerTubeProfile(
-                name = "IOS",
-                version = "20.10.4",
-                userAgent = "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_1 like Mac OS X)",
-                extraClientFields = mapOf(
-                    "deviceMake" to "Apple",
-                    "deviceModel" to "iPhone16,2",
-                    "hl" to "en",
-                    "gl" to "US",
-                ),
-            ),
-            InnerTubeProfile(
-                name = "ANDROID",
-                version = "20.10.38",
-                userAgent = "com.google.android.youtube/20.10.38 (Linux; U; Android 14; en_US)",
-                extraClientFields = mapOf(
-                    "androidSdkVersion" to 34,
-                    "hl" to "en",
-                    "gl" to "US",
-                ),
-            ),
         )
 
         for (profile in profiles) {
             currentCoroutineContext().ensureActive()
-            val candidate = fetchInnerTubePlayer(videoId, profile, visitorData)
-            if (candidate != null) {
-                val playability = candidate.optJSONObject("playabilityStatus")
-                val status = playability?.optString("status").orEmpty()
-                val hasCaptions = hasCaptionTracks(candidate)
-                if (hasCaptions) {
-                    playerJson = candidate
-                    break
-                } else if (status.equals("OK", ignoreCase = true) && playerJson == null) {
-                    playerJson = candidate
-                } else if (status.isNotBlank()) {
-                    lastPlayabilityError = playability?.optString("reason")
-                        ?.takeIf { it.isNotBlank() }
-                        ?: status
-                }
+            val candidate = fetchInnerTubePlayer(videoId, profile, visitorData) ?: continue
+            val playability = candidate.optJSONObject("playabilityStatus")
+            val status = playability?.optString("status").orEmpty()
+
+            if (bestMetadataPlayer == null && (status.equals("OK", ignoreCase = true) || candidate.optJSONObject("videoDetails") != null)) {
+                bestMetadataPlayer = candidate
             }
-        }
+            if (!status.equals("OK", ignoreCase = true) && status.isNotBlank()) {
+                lastPlayabilityError = playability?.optString("reason")
+                    ?.takeIf { it.isNotBlank() }
+                    ?: status
+            }
 
-        // Bước 1: Nếu player trả về danh sách phụ đề (ưu tiên phụ đề thủ công chuẩn câu trước ASR) -> tải ngay!
-        val tracks = playerJson?.let { parseCaptionTracks(it) }.orEmpty()
-        val videoDetails = playerJson?.optJSONObject("videoDetails")
+            val tracks = parseCaptionTracks(candidate)
+            if (tracks.isEmpty()) continue
 
-        if (tracks.isNotEmpty()) {
             val orderedTracks = orderTracksByPriority(tracks, preferredSourceLang)
-            var selectedTrack: SubtitleTrackInfo? = null
-            var cues: List<SubtitleCue> = emptyList()
+            if (firstDiscoveredTrack == null) {
+                firstDiscoveredTrack = orderedTracks.firstOrNull()
+            }
 
-            for (track in orderedTracks.take(4)) {
+            for (track in orderedTracks.take(3)) {
                 currentCoroutineContext().ensureActive()
                 val captionBaseUrl = track.url ?: continue
                 onStatus("Đang tải phụ đề (${track.displayName})...")
-                val parsed = downloadAndParseTrack(captionBaseUrl)
+                val parsed = downloadAndParseTrack(captionBaseUrl, profile.userAgent)
                 if (parsed.isNotEmpty()) {
-                    selectedTrack = track
-                    cues = SubtitleCueMerger.mergeFragmentedCues(parsed, isAutoGenerated = track.isAutoGenerated)
-                    break
+                    val videoDetails = candidate.optJSONObject("videoDetails")
+                        ?: bestMetadataPlayer?.optJSONObject("videoDetails")
+                    return@withContext buildSuccessResult(
+                        videoId = videoId,
+                        videoDetails = videoDetails,
+                        oembed = null,
+                        orderedTracks = orderedTracks,
+                        selectedTrack = track,
+                        cues = SubtitleCueMerger.mergeFragmentedCues(parsed, isAutoGenerated = track.isAutoGenerated),
+                        extractorLabel = displayName,
+                    )
                 }
-            }
-
-            if (cues.isNotEmpty() && selectedTrack != null) {
-                val title = videoDetails?.optString("title")?.takeIf { it.isNotBlank() } ?: "Video YouTube ($videoId)"
-                val author = videoDetails?.optString("author")?.takeIf { it.isNotBlank() }
-                val durationSec = videoDetails?.optString("lengthSeconds")?.toLongOrNull()
-                val thumbUrl = extractBestThumbnail(videoDetails) ?: "https://i.ytimg.com/vi/$videoId/hqdefault.jpg"
-                val metadata = VideoMetadata(
-                    sourceUrl = "https://www.youtube.com/watch?v=$videoId",
-                    videoId = videoId,
-                    title = title,
-                    author = author,
-                    durationSeconds = durationSec,
-                    thumbnailUrl = thumbUrl,
-                    platform = "YouTube",
-                    availableTracks = orderedTracks,
-                    selectedTrackLanguage = selectedTrack.languageCode,
-                    isAutoGenerated = selectedTrack.isAutoGenerated,
-                )
-                return@withContext ExtractedSubtitles(
-                    metadata = metadata,
-                    cues = cues,
-                    extractorUsed = displayName,
-                )
             }
         }
 
-        // Bước 2: Dự phòng Transcript API (chỉ gọi khi player chưa lấy được phụ đề) -> trả về ngay kèm oEmbed
+        // Bước 2: Lấy trang watch Desktop (1 lượt HTML lấy đồng thời playerResponse + ytInitialData + clientVersion + visitorData)
+        currentCoroutineContext().ensureActive()
+        onStatus("Đang kiểm tra phụ đề và bản chép lời từ trang YouTube...")
+        val watchData = fetchWatchPageBundle(videoId)
+        if (!watchData?.visitorData.isNullOrBlank()) {
+            visitorData = watchData?.visitorData
+            cachedVisitorData = visitorData
+            cachedVisitorTimestampMs = System.currentTimeMillis()
+        }
+        val activeWebClientVersion = watchData?.clientVersion ?: WEB_CLIENT_VERSION
+
+        val watchPlayer = watchData?.playerResponse
+        if (watchPlayer != null) {
+            if (bestMetadataPlayer == null) {
+                bestMetadataPlayer = watchPlayer
+            }
+            val webTracks = orderTracksByPriority(parseCaptionTracks(watchPlayer), preferredSourceLang)
+            if (firstDiscoveredTrack == null) {
+                firstDiscoveredTrack = webTracks.firstOrNull()
+            }
+            for (track in webTracks.take(3)) {
+                currentCoroutineContext().ensureActive()
+                val baseUrl = track.url ?: continue
+                onStatus("Đang tải phụ đề (${track.displayName})...")
+                val parsed = downloadAndParseTrack(baseUrl, DESKTOP_WEB_USER_AGENT)
+                if (parsed.isNotEmpty()) {
+                    return@withContext buildSuccessResult(
+                        videoId = videoId,
+                        videoDetails = watchPlayer.optJSONObject("videoDetails")
+                            ?: bestMetadataPlayer?.optJSONObject("videoDetails"),
+                        oembed = null,
+                        orderedTracks = webTracks,
+                        selectedTrack = track,
+                        cues = SubtitleCueMerger.mergeFragmentedCues(parsed, isAutoGenerated = track.isAutoGenerated),
+                        extractorLabel = displayName,
+                    )
+                }
+            }
+        }
+
+        // Bước 3: Lấy trực tiếp qua YouTube Transcript API (không bị chặn timedtext 0 byte!),
+        // thử bằng params thật từ ytInitialData -> /next (WEB) -> /next (ANDROID) -> protobuf fallback
         onStatus("Đang thử lấy bản chép lời trực tiếp qua YouTube Transcript API...")
         currentCoroutineContext().ensureActive()
         val transcriptResult = runCatching {
-            fetchTranscriptViaApi(videoId, preferredSourceLang, visitorData)
+            fetchTranscriptViaApi(
+                videoId = videoId,
+                preferredSourceLang = preferredSourceLang,
+                visitorData = visitorData,
+                webClientVersion = activeWebClientVersion,
+                watchTranscriptParams = watchData?.transcriptParams,
+                trackHint = firstDiscoveredTrack,
+            )
         }.getOrElse { err ->
             if (err is VietDubException.RateLimited) throw err
             null
         }
 
         if (transcriptResult != null && transcriptResult.cues.isNotEmpty()) {
+            val videoDetails = bestMetadataPlayer?.optJSONObject("videoDetails")
             val oembed = if (videoDetails == null) {
                 runCatching { fetchOEmbedMetadata(videoId) }.getOrNull()
             } else {
                 null
             }
-            val title = videoDetails?.optString("title")?.takeIf { it.isNotBlank() }
-                ?: oembed?.optString("title")?.takeIf { it.isNotBlank() }
-                ?: "Video YouTube ($videoId)"
-            val author = videoDetails?.optString("author")?.takeIf { it.isNotBlank() }
-                ?: oembed?.optString("author_name")?.takeIf { it.isNotBlank() }
-            val durationSec = videoDetails?.optString("lengthSeconds")?.toLongOrNull()
-            val thumbUrl = extractBestThumbnail(videoDetails)
-                ?: oembed?.optString("thumbnail_url")?.takeIf { it.isNotBlank() }
-                ?: "https://i.ytimg.com/vi/$videoId/hqdefault.jpg"
-
-            val mergedCues = SubtitleCueMerger.mergeFragmentedCues(
-                cues = transcriptResult.cues,
+            val transcriptTrack = SubtitleTrackInfo(
+                languageCode = transcriptResult.languageCode,
+                displayName = transcriptResult.displayName,
                 isAutoGenerated = true,
+                url = null,
             )
-            val metadata = VideoMetadata(
-                sourceUrl = "https://www.youtube.com/watch?v=$videoId",
+            return@withContext buildSuccessResult(
                 videoId = videoId,
-                title = title,
-                author = author,
-                durationSeconds = durationSec,
-                thumbnailUrl = thumbUrl,
-                platform = "YouTube",
-                availableTracks = listOf(
-                    SubtitleTrackInfo(
-                        languageCode = transcriptResult.languageCode,
-                        displayName = transcriptResult.displayName,
-                        isAutoGenerated = true,
-                        url = null,
-                    )
-                ),
-                selectedTrackLanguage = transcriptResult.languageCode,
-                isAutoGenerated = true,
-            )
-            return@withContext ExtractedSubtitles(
-                metadata = metadata,
-                cues = mergedCues,
-                extractorUsed = "$displayName (Transcript API)",
+                videoDetails = videoDetails,
+                oembed = oembed,
+                orderedTracks = listOf(transcriptTrack),
+                selectedTrack = transcriptTrack,
+                cues = SubtitleCueMerger.mergeFragmentedCues(transcriptResult.cues, isAutoGenerated = true),
+                extractorLabel = "$displayName (Transcript API)",
             )
         }
 
-        // Bước 3: Dự phòng cuối qua trang watch HTML
-        currentCoroutineContext().ensureActive()
-        onStatus("Đang kiểm tra thêm phụ đề từ trang web YouTube...")
-        val webFallback = fetchFromWatchHtml(videoId)
-        if (webFallback != null && hasCaptionTracks(webFallback)) {
-            val webTracks = orderTracksByPriority(parseCaptionTracks(webFallback), preferredSourceLang)
-            for (track in webTracks.take(3)) {
-                currentCoroutineContext().ensureActive()
-                val baseUrl = track.url ?: continue
-                val parsed = downloadAndParseTrack(baseUrl)
-                if (parsed.isNotEmpty()) {
-                    val webDetails = webFallback.optJSONObject("videoDetails")
-                    val title = webDetails?.optString("title")?.takeIf { it.isNotBlank() } ?: "Video YouTube ($videoId)"
-                    val author = webDetails?.optString("author")?.takeIf { it.isNotBlank() }
-                    val durationSec = webDetails?.optString("lengthSeconds")?.toLongOrNull()
-                    val thumbUrl = extractBestThumbnail(webDetails) ?: "https://i.ytimg.com/vi/$videoId/hqdefault.jpg"
-                    return@withContext ExtractedSubtitles(
-                        metadata = VideoMetadata(
-                            sourceUrl = "https://www.youtube.com/watch?v=$videoId",
-                            videoId = videoId,
-                            title = title,
-                            author = author,
-                            durationSeconds = durationSec,
-                            thumbnailUrl = thumbUrl,
-                            platform = "YouTube",
-                            availableTracks = webTracks,
-                            selectedTrackLanguage = track.languageCode,
-                            isAutoGenerated = track.isAutoGenerated,
-                        ),
-                        cues = SubtitleCueMerger.mergeFragmentedCues(parsed, isAutoGenerated = track.isAutoGenerated),
-                        extractorUsed = displayName,
-                    )
-                }
-            }
-        }
-
-        val resolvedPlayer = playerJson ?: webFallback ?: throw VietDubException.ExtractorFailed(
+        val resolvedPlayer = bestMetadataPlayer ?: throw VietDubException.ExtractorFailed(
             lastPlayabilityError?.let { "YouTube từ chối phát video này: $it" }
                 ?: "Không đọc được thông tin video từ YouTube. Hãy kiểm tra lại liên kết hoặc thử chế độ dự phòng."
         )
@@ -287,8 +265,45 @@ class YouTubeInnerTubeExtractor(
             ?: "Video YouTube ($videoId)"
 
         throw VietDubException.NoSubtitlesAvailable(
-            message = "Video \"$finalTitle\" không có phụ đề sẵn trên YouTube. Tính năng tự nhận dạng giọng nói offline sẽ có ở Giai đoạn 4 — hiện tại bạn có thể dán bản chép lời hoặc chọn tệp .srt/.vtt.",
+            message = "Video \"$finalTitle\" không có phụ đề sẵn hoặc YouTube đang chặn tải phụ đề trực tiếp. Hệ thống sẽ thử dự phòng yt-dlp, hoặc bạn có thể dán bản chép lời / chọn tệp .srt.",
             videoTitle = finalTitle,
+        )
+    }
+
+    private fun buildSuccessResult(
+        videoId: String,
+        videoDetails: JSONObject?,
+        oembed: JSONObject?,
+        orderedTracks: List<SubtitleTrackInfo>,
+        selectedTrack: SubtitleTrackInfo,
+        cues: List<SubtitleCue>,
+        extractorLabel: String,
+    ): ExtractedSubtitles {
+        val title = videoDetails?.optString("title")?.takeIf { it.isNotBlank() }
+            ?: oembed?.optString("title")?.takeIf { it.isNotBlank() }
+            ?: "Video YouTube ($videoId)"
+        val author = videoDetails?.optString("author")?.takeIf { it.isNotBlank() }
+            ?: oembed?.optString("author_name")?.takeIf { it.isNotBlank() }
+        val durationSec = videoDetails?.optString("lengthSeconds")?.toLongOrNull()
+        val thumbUrl = extractBestThumbnail(videoDetails)
+            ?: oembed?.optString("thumbnail_url")?.takeIf { it.isNotBlank() }
+            ?: "https://i.ytimg.com/vi/$videoId/hqdefault.jpg"
+        val metadata = VideoMetadata(
+            sourceUrl = "https://www.youtube.com/watch?v=$videoId",
+            videoId = videoId,
+            title = title,
+            author = author,
+            durationSeconds = durationSec,
+            thumbnailUrl = thumbUrl,
+            platform = "YouTube",
+            availableTracks = orderedTracks,
+            selectedTrackLanguage = selectedTrack.languageCode,
+            isAutoGenerated = selectedTrack.isAutoGenerated,
+        )
+        return ExtractedSubtitles(
+            metadata = metadata,
+            cues = cues,
+            extractorUsed = extractorLabel,
         )
     }
 
@@ -308,11 +323,13 @@ class YouTubeInnerTubeExtractor(
 
     private fun fetchVisitorData(videoId: String): String? {
         val payload = JSONObject().apply {
-            put("context", JSONObject().put("client", buildWebClientJson(null)))
+            put("context", JSONObject().put("client", buildWebClientJson(null, WEB_CLIENT_VERSION)))
         }
         val req = Request.Builder()
             .url("https://www.youtube.com/youtubei/v1/visitor_id?prettyPrint=false")
-            .header("User-Agent", WEB_USER_AGENT)
+            .header("User-Agent", DESKTOP_WEB_USER_AGENT)
+            .header("X-YouTube-Client-Name", "1")
+            .header("X-YouTube-Client-Version", WEB_CLIENT_VERSION)
             .header("Content-Type", "application/json")
             .header("Origin", "https://www.youtube.com")
             .header("Referer", "https://www.youtube.com/watch?v=$videoId")
@@ -325,7 +342,7 @@ class YouTubeInnerTubeExtractor(
             ?.takeIf { it.isNotBlank() }
         if (fromApi != null) return fromApi
 
-        val html = executeTextGet("https://www.youtube.com/embed/$videoId") ?: return null
+        val html = executeTextGet("https://www.youtube.com/embed/$videoId", DESKTOP_WEB_USER_AGENT) ?: return null
         return Regex(""""visitorData"\s*:\s*"([^"]+)"""")
             .find(html)
             ?.groupValues
@@ -334,8 +351,10 @@ class YouTubeInnerTubeExtractor(
     }
 
     private fun fetchOEmbedMetadata(videoId: String): JSONObject? {
-        val text = executeTextGet("https://www.youtube.com/oembed?url=https://www.youtube.com/watch?v=$videoId&format=json")
-            ?: return null
+        val text = executeTextGet(
+            url = "https://www.youtube.com/oembed?url=https://www.youtube.com/watch?v=$videoId&format=json",
+            userAgent = DESKTOP_WEB_USER_AGENT,
+        ) ?: return null
         return runCatching { JSONObject(text) }.getOrNull()
     }
 
@@ -343,39 +362,89 @@ class YouTubeInnerTubeExtractor(
         videoId: String,
         preferredSourceLang: String?,
         visitorData: String?,
+        webClientVersion: String,
+        watchTranscriptParams: String?,
+        trackHint: SubtitleTrackInfo?,
     ): TranscriptApiResult? {
-        val nextParams = fetchTranscriptParamsFromNext(videoId, visitorData)
-        val fallbackParams = encodeTranscriptParamsFallback(videoId)
-        val candidateParams = listOfNotNull(nextParams, fallbackParams).distinct()
+        val candidateParams = LinkedHashSet<String>()
+        if (!watchTranscriptParams.isNullOrBlank()) {
+            candidateParams.add(watchTranscriptParams)
+        }
 
-        for (params in candidateParams) {
-            val initialJson = fetchGetTranscript(videoId, params, visitorData) ?: continue
-            val chosenJson = maybeSwitchTranscriptLanguage(videoId, initialJson, preferredSourceLang, visitorData)
-                ?: initialJson
-            val cues = parseGetTranscriptCues(chosenJson)
-            if (cues.isNotEmpty()) {
-                val langLabel = extractSelectedTranscriptLanguage(chosenJson)
-                val langCode = preferredSourceLang
-                    ?.takeIf { it.isNotBlank() && !it.equals("auto", ignoreCase = true) }
-                    ?: "auto"
-                return TranscriptApiResult(
-                    cues = cues,
-                    languageCode = langCode,
-                    displayName = langLabel ?: "Bản chép lời YouTube",
+        // Lấy params từ /next bằng Desktop WEB
+        runCatching { fetchTranscriptParamsFromNextWeb(videoId, visitorData, webClientVersion) }
+            .getOrNull()
+            ?.takeIf { it.isNotBlank() }
+            ?.let { candidateParams.add(it) }
+
+        // Dự phòng lấy params từ /next bằng ANDROID client
+        if (candidateParams.isEmpty()) {
+            runCatching { fetchTranscriptParamsFromNextAndroid(videoId, visitorData) }
+                .getOrNull()
+                ?.takeIf { it.isNotBlank() }
+                ?.let { candidateParams.add(it) }
+        }
+
+        // Dự phòng mã hóa protobuf chuẩn theo ngôn ngữ track phát hiện được + dạng cơ bản
+        if (trackHint != null) {
+            candidateParams.add(
+                encodeTranscriptParamsWithTrack(
+                    videoId = videoId,
+                    languageCode = trackHint.languageCode,
+                    isAuto = trackHint.isAutoGenerated,
                 )
+            )
+        }
+        candidateParams.add(encodeTranscriptParamsFallback(videoId))
+
+        // Thử gọi get_transcript bằng Desktop WEB trước, nếu chưa ra thử tiếp ANDROID
+        for (useAndroidClient in listOf(false, true)) {
+            for (params in candidateParams) {
+                val initialJson = if (useAndroidClient) {
+                    fetchGetTranscriptAndroid(videoId, params, visitorData)
+                } else {
+                    fetchGetTranscriptWeb(videoId, params, visitorData, webClientVersion)
+                } ?: continue
+
+                val chosenJson = if (!useAndroidClient) {
+                    maybeSwitchTranscriptLanguage(videoId, initialJson, preferredSourceLang, visitorData, webClientVersion)
+                        ?: initialJson
+                } else {
+                    initialJson
+                }
+
+                val cues = parseGetTranscriptCues(chosenJson)
+                if (cues.isNotEmpty()) {
+                    val langLabel = extractSelectedTranscriptLanguage(chosenJson)
+                    val langCode = preferredSourceLang
+                        ?.takeIf { it.isNotBlank() && !it.equals("auto", ignoreCase = true) }
+                        ?: trackHint?.languageCode
+                        ?: "auto"
+                    return TranscriptApiResult(
+                        cues = cues,
+                        languageCode = langCode,
+                        displayName = langLabel ?: "Bản chép lời YouTube",
+                    )
+                }
             }
         }
         return null
     }
 
-    private fun fetchTranscriptParamsFromNext(videoId: String, visitorData: String?): String? {
+    private fun fetchTranscriptParamsFromNextWeb(
+        videoId: String,
+        visitorData: String?,
+        webClientVersion: String,
+    ): String? {
         val payload = JSONObject().apply {
             put("videoId", videoId)
-            put("context", JSONObject().put("client", buildWebClientJson(visitorData)))
+            put("context", JSONObject().put("client", buildWebClientJson(visitorData, webClientVersion)))
         }
         val request = Request.Builder()
             .url("https://www.youtube.com/youtubei/v1/next?prettyPrint=false")
-            .header("User-Agent", WEB_USER_AGENT)
+            .header("User-Agent", DESKTOP_WEB_USER_AGENT)
+            .header("X-YouTube-Client-Name", "1")
+            .header("X-YouTube-Client-Version", webClientVersion)
             .header("Accept-Language", "en-US,en;q=0.9,vi;q=0.8")
             .header("Content-Type", "application/json")
             .header("Origin", "https://www.youtube.com")
@@ -388,18 +457,68 @@ class YouTubeInnerTubeExtractor(
         return findGetTranscriptParams(json)
     }
 
-    private fun fetchGetTranscript(videoId: String, params: String, visitorData: String?): JSONObject? {
+    private fun fetchTranscriptParamsFromNextAndroid(videoId: String, visitorData: String?): String? {
+        val payload = JSONObject().apply {
+            put("videoId", videoId)
+            put("context", JSONObject().put("client", buildAndroidClientJson(visitorData)))
+        }
+        val request = Request.Builder()
+            .url("https://www.youtube.com/youtubei/v1/next?prettyPrint=false")
+            .header("User-Agent", ANDROID_USER_AGENT)
+            .header("X-YouTube-Client-Name", "3")
+            .header("X-YouTube-Client-Version", ANDROID_CLIENT_VERSION)
+            .header("Accept-Language", "en-US,en;q=0.9,vi;q=0.8")
+            .header("Content-Type", "application/json")
+            .apply { if (!visitorData.isNullOrBlank()) header("X-Goog-Visitor-Id", visitorData) }
+            .post(payload.toString().toRequestBody(JSON_MEDIA_TYPE))
+            .build()
+
+        val json = executeJsonRequest(request) ?: return null
+        return findGetTranscriptParams(json)
+    }
+
+    private fun fetchGetTranscriptWeb(
+        videoId: String,
+        params: String,
+        visitorData: String?,
+        webClientVersion: String,
+    ): JSONObject? {
         val payload = JSONObject().apply {
             put("params", params)
-            put("context", JSONObject().put("client", buildWebClientJson(visitorData)))
+            put("context", JSONObject().put("client", buildWebClientJson(visitorData, webClientVersion)))
         }
         val request = Request.Builder()
             .url("https://www.youtube.com/youtubei/v1/get_transcript?prettyPrint=false")
-            .header("User-Agent", WEB_USER_AGENT)
+            .header("User-Agent", DESKTOP_WEB_USER_AGENT)
+            .header("X-YouTube-Client-Name", "1")
+            .header("X-YouTube-Client-Version", webClientVersion)
             .header("Accept-Language", "en-US,en;q=0.9,vi;q=0.8")
             .header("Content-Type", "application/json")
             .header("Origin", "https://www.youtube.com")
             .header("Referer", "https://www.youtube.com/watch?v=$videoId")
+            .apply { if (!visitorData.isNullOrBlank()) header("X-Goog-Visitor-Id", visitorData) }
+            .post(payload.toString().toRequestBody(JSON_MEDIA_TYPE))
+            .build()
+
+        return executeJsonRequest(request)
+    }
+
+    private fun fetchGetTranscriptAndroid(
+        videoId: String,
+        params: String,
+        visitorData: String?,
+    ): JSONObject? {
+        val payload = JSONObject().apply {
+            put("params", params)
+            put("context", JSONObject().put("client", buildAndroidClientJson(visitorData)))
+        }
+        val request = Request.Builder()
+            .url("https://www.youtube.com/youtubei/v1/get_transcript?prettyPrint=false")
+            .header("User-Agent", ANDROID_USER_AGENT)
+            .header("X-YouTube-Client-Name", "3")
+            .header("X-YouTube-Client-Version", ANDROID_CLIENT_VERSION)
+            .header("Accept-Language", "en-US,en;q=0.9,vi;q=0.8")
+            .header("Content-Type", "application/json")
             .apply { if (!visitorData.isNullOrBlank()) header("X-Goog-Visitor-Id", visitorData) }
             .post(payload.toString().toRequestBody(JSON_MEDIA_TYPE))
             .build()
@@ -412,6 +531,7 @@ class YouTubeInnerTubeExtractor(
         transcriptJson: JSONObject,
         preferredSourceLang: String?,
         visitorData: String?,
+        webClientVersion: String,
     ): JSONObject? {
         val pref = preferredSourceLang?.trim()?.lowercase()?.takeIf { it.isNotBlank() && it != "auto" }
             ?: return null
@@ -433,7 +553,7 @@ class YouTubeInnerTubeExtractor(
             ?.takeIf { it.isNotBlank() }
             ?: return null
 
-        return fetchGetTranscript(videoId, continuation, visitorData)
+        return fetchGetTranscriptWeb(videoId, continuation, visitorData, webClientVersion)
     }
 
     private fun parseGetTranscriptCues(transcriptJson: JSONObject): List<SubtitleCue> {
@@ -443,18 +563,22 @@ class YouTubeInnerTubeExtractor(
 
         val rawCues = mutableListOf<SubtitleCue>()
         for (seg in segments) {
-            val startMs = seg.optString("startMs").toLongOrNull() ?: continue
+            val startMs = seg.optString("startMs").toLongOrNull()
+                ?: seg.optLong("startMs", -1L).takeIf { it >= 0L }
+                ?: parseFormattedTimeToMs(
+                    seg.optJSONObject("startTimeText")?.optString("simpleText")
+                        ?: seg.optJSONObject("startTimeText")?.optString("content")
+                        ?: seg.optString("startTimeText")
+                )
+                ?: continue
             val endMsRaw = seg.optString("endMs").toLongOrNull()
-            val runs = seg.optJSONObject("snippet")?.optJSONArray("runs") ?: continue
-            val textBuilder = StringBuilder()
-            for (i in 0 until runs.length()) {
-                val run = runs.optJSONObject(i) ?: continue
-                textBuilder.append(run.optString("text", ""))
-            }
-            val cleanText = textBuilder.toString()
+                ?: seg.optLong("endMs", -1L).takeIf { it > startMs }
+
+            val snippetObj = seg.optJSONObject("snippet")
+            val text = extractTextFromSnippet(snippetObj)
                 .replace(Regex("""\s+"""), " ")
                 .trim()
-            if (cleanText.isBlank()) continue
+            if (text.isBlank()) continue
 
             val safeEndMs = if (endMsRaw != null && endMsRaw > startMs) {
                 endMsRaw
@@ -466,17 +590,44 @@ class YouTubeInnerTubeExtractor(
                     index = rawCues.size + 1,
                     startMs = startMs,
                     endMs = max(startMs + 250L, safeEndMs),
-                    originalText = cleanText,
+                    originalText = text,
                 )
             )
         }
         return rawCues
     }
 
+    private fun extractTextFromSnippet(snippetObj: JSONObject?): String {
+        if (snippetObj == null) return ""
+        val runs = snippetObj.optJSONArray("runs")
+        if (runs != null && runs.length() > 0) {
+            val sb = StringBuilder()
+            for (i in 0 until runs.length()) {
+                val run = runs.optJSONObject(i) ?: continue
+                sb.append(run.optString("text", ""))
+            }
+            if (sb.isNotBlank()) return sb.toString()
+        }
+        snippetObj.optString("content").takeIf { it.isNotBlank() }?.let { return it }
+        snippetObj.optString("simpleText").takeIf { it.isNotBlank() }?.let { return it }
+        return ""
+    }
+
+    private fun parseFormattedTimeToMs(raw: String?): Long? {
+        val text = raw?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        val parts = text.split(":").mapNotNull { it.trim().toLongOrNull() }
+        return when (parts.size) {
+            2 -> (parts[0] * 60L + parts[1]) * 1000L
+            3 -> (parts[0] * 3600L + parts[1] * 60L + parts[2]) * 1000L
+            else -> null
+        }
+    }
+
     private fun collectTranscriptSegments(node: Any?, out: MutableList<JSONObject>) {
         when (node) {
             is JSONObject -> {
                 val renderer = node.optJSONObject("transcriptSegmentRenderer")
+                    ?: node.optJSONObject("transcriptSegmentViewModel")
                 if (renderer != null) {
                     out.add(renderer)
                     return
@@ -570,21 +721,68 @@ class YouTubeInnerTubeExtractor(
     }
 
     private fun encodeTranscriptParamsFallback(videoId: String): String {
-        val idBytes = videoId.toByteArray(Charsets.UTF_8)
-        val protobuf = ByteArray(2 + idBytes.size)
-        protobuf[0] = 0x0A
-        protobuf[1] = idBytes.size.toByte()
-        System.arraycopy(idBytes, 0, protobuf, 2, idBytes.size)
+        val out = ByteArrayOutputStream()
+        writeProtobufString(out, 1, videoId)
         return Base64.encodeToString(
-            protobuf,
+            out.toByteArray(),
             Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING
         )
     }
 
-    private fun buildWebClientJson(visitorData: String?): JSONObject {
+    private fun encodeTranscriptParamsWithTrack(
+        videoId: String,
+        languageCode: String,
+        isAuto: Boolean,
+    ): String {
+        val inner = ByteArrayOutputStream()
+        if (isAuto) {
+            writeProtobufString(inner, 1, "asr")
+        }
+        writeProtobufString(inner, 2, languageCode)
+        val innerBase64 = Base64.encodeToString(
+            inner.toByteArray(),
+            Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING
+        )
+        val outer = ByteArrayOutputStream()
+        writeProtobufString(outer, 1, videoId)
+        writeProtobufString(outer, 2, innerBase64)
+        outer.write(0x18) // field 3, varint
+        outer.write(0x01)
+        return Base64.encodeToString(
+            outer.toByteArray(),
+            Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING
+        )
+    }
+
+    private fun writeProtobufString(out: ByteArrayOutputStream, fieldNumber: Int, value: String) {
+        val bytes = value.toByteArray(Charsets.UTF_8)
+        out.write((fieldNumber shl 3) or 2)
+        var len = bytes.size
+        while (len > 0x7F) {
+            out.write((len and 0x7F) or 0x80)
+            len = len ushr 7
+        }
+        out.write(len)
+        out.write(bytes)
+    }
+
+    private fun buildWebClientJson(visitorData: String?, clientVersion: String): JSONObject {
         return JSONObject().apply {
             put("clientName", "WEB")
-            put("clientVersion", WEB_CLIENT_VERSION)
+            put("clientVersion", clientVersion)
+            put("hl", "en")
+            put("gl", "US")
+            if (!visitorData.isNullOrBlank()) put("visitorData", visitorData)
+        }
+    }
+
+    private fun buildAndroidClientJson(visitorData: String?): JSONObject {
+        return JSONObject().apply {
+            put("clientName", "ANDROID")
+            put("clientVersion", ANDROID_CLIENT_VERSION)
+            put("osName", "Android")
+            put("osVersion", "14")
+            put("androidSdkVersion", 34)
             put("hl", "en")
             put("gl", "US")
             if (!visitorData.isNullOrBlank()) put("visitorData", visitorData)
@@ -616,6 +814,8 @@ class YouTubeInnerTubeExtractor(
         val request = Request.Builder()
             .url("https://www.youtube.com/youtubei/v1/player?prettyPrint=false")
             .header("User-Agent", profile.userAgent)
+            .header("X-YouTube-Client-Name", profile.clientIdHeader)
+            .header("X-YouTube-Client-Version", profile.version)
             .header("Accept-Language", "en-US,en;q=0.9,vi;q=0.8")
             .header("Content-Type", "application/json")
             .apply { if (!visitorData.isNullOrBlank()) header("X-Goog-Visitor-Id", visitorData) }
@@ -625,11 +825,19 @@ class YouTubeInnerTubeExtractor(
         return executeJsonRequest(request)
     }
 
-    private fun fetchFromWatchHtml(videoId: String): JSONObject? {
+    private data class WatchPageBundle(
+        val playerResponse: JSONObject?,
+        val transcriptParams: String?,
+        val clientVersion: String?,
+        val visitorData: String?,
+    )
+
+    private fun fetchWatchPageBundle(videoId: String): WatchPageBundle? {
         val request = Request.Builder()
             .url("https://www.youtube.com/watch?v=$videoId&hl=en&bpctr=9999999999")
-            .header("User-Agent", WEB_USER_AGENT)
+            .header("User-Agent", DESKTOP_WEB_USER_AGENT)
             .header("Accept-Language", "en-US,en;q=0.9,vi;q=0.8")
+            .header("Cookie", "CONSENT=YES+cb.20210328-17-p0.en+FX+667")
             .get()
             .build()
 
@@ -639,10 +847,30 @@ class YouTubeInnerTubeExtractor(
             call.execute().use { response ->
                 if (!response.isSuccessful) return null
                 val html = response.body?.string().orEmpty()
-                val marker = "var ytInitialPlayerResponse = "
-                val startIdx = html.indexOf(marker)
-                if (startIdx < 0) return null
-                extractBalancedJsonObject(html, startIdx + marker.length)?.let { JSONObject(it) }
+                if (html.isBlank()) return null
+
+                val playerJson = extractJsonByMarkers(
+                    html,
+                    listOf("var ytInitialPlayerResponse = ", "window[\"ytInitialPlayerResponse\"] = "),
+                )
+                val initialDataJson = extractJsonByMarkers(
+                    html,
+                    listOf("var ytInitialData = ", "window[\"ytInitialData\"] = "),
+                )
+                val transcriptParams = initialDataJson?.let { findGetTranscriptParams(it) }
+                val clientVer = Regex(""""INNERTUBE_CLIENT_VERSION"\s*:\s*"([^"]+)"""")
+                    .find(html)?.groupValues?.getOrNull(1)
+                val visitor = Regex(""""VISITOR_DATA"\s*:\s*"([^"]+)"""")
+                    .find(html)?.groupValues?.getOrNull(1)
+                    ?: Regex(""""visitorData"\s*:\s*"([^"]+)"""")
+                        .find(html)?.groupValues?.getOrNull(1)
+
+                WatchPageBundle(
+                    playerResponse = playerJson,
+                    transcriptParams = transcriptParams,
+                    clientVersion = clientVer,
+                    visitorData = visitor,
+                )
             }
         } catch (e: IOException) {
             if (call.isCanceled()) throw e
@@ -654,27 +882,36 @@ class YouTubeInnerTubeExtractor(
         }
     }
 
-    private fun downloadAndParseTrack(baseUrl: String): List<SubtitleCue> {
+    private fun extractJsonByMarkers(html: String, markers: List<String>): JSONObject? {
+        for (marker in markers) {
+            val startIdx = html.indexOf(marker)
+            if (startIdx >= 0) {
+                val jsonText = extractBalancedJsonObject(html, startIdx + marker.length)
+                if (jsonText != null) {
+                    runCatching { JSONObject(jsonText) }.getOrNull()?.let { return it }
+                }
+            }
+        }
+        return null
+    }
+
+    private fun downloadAndParseTrack(baseUrl: String, userAgent: String): List<SubtitleCue> {
         val normalizedBase = baseUrl.replace("\\u0026", "&")
 
-        val json3Url = replaceOrAppendFmt(normalizedBase, "json3")
-        val json3Body = executeTextGet(json3Url)
-        if (!json3Body.isNullOrBlank()) {
-            val parsed = runCatching { SrtVttParser.parseSubtitleContent(json3Body) }.getOrDefault(emptyList())
-            if (parsed.isNotEmpty()) return parsed
-        }
+        // Thử nguyên bản baseUrl trước (giữ nguyên chữ ký/fmt gốc của client) rồi mới thử json3, vtt, srv3
+        val candidateUrls = linkedSetOf(
+            normalizedBase,
+            replaceOrAppendFmt(normalizedBase, "json3"),
+            replaceOrAppendFmt(normalizedBase, "vtt"),
+            replaceOrAppendFmt(normalizedBase, "srv3"),
+        )
 
-        val vttUrl = replaceOrAppendFmt(normalizedBase, "vtt")
-        val vttBody = executeTextGet(vttUrl)
-        if (!vttBody.isNullOrBlank()) {
-            val parsed = runCatching { SrtVttParser.parseSubtitleContent(vttBody) }.getOrDefault(emptyList())
-            if (parsed.isNotEmpty()) return parsed
-        }
-
-        val xmlBody = executeTextGet(normalizedBase)
-        if (!xmlBody.isNullOrBlank()) {
-            val parsed = runCatching { SrtVttParser.parseSubtitleContent(xmlBody) }.getOrDefault(emptyList())
-            if (parsed.isNotEmpty()) return parsed
+        for (candidateUrl in candidateUrls) {
+            val body = executeTextGet(candidateUrl, userAgent)
+            if (!body.isNullOrBlank()) {
+                val parsed = runCatching { SrtVttParser.parseSubtitleContent(body) }.getOrDefault(emptyList())
+                if (parsed.isNotEmpty()) return parsed
+            }
         }
 
         return emptyList()
@@ -718,10 +955,11 @@ class YouTubeInnerTubeExtractor(
         }
     }
 
-    private fun executeTextGet(url: String): String? {
+    private fun executeTextGet(url: String, userAgent: String): String? {
         val request = Request.Builder()
             .url(url)
-            .header("User-Agent", WEB_USER_AGENT)
+            .header("User-Agent", userAgent)
+            .header("Accept-Language", "en-US,en;q=0.9,vi;q=0.8")
             .get()
             .build()
 
@@ -744,14 +982,6 @@ class YouTubeInnerTubeExtractor(
         } finally {
             activeCall.compareAndSet(call, null)
         }
-    }
-
-    private fun hasCaptionTracks(playerJson: JSONObject): Boolean {
-        val arr = playerJson
-            .optJSONObject("captions")
-            ?.optJSONObject("playerCaptionsTracklistRenderer")
-            ?.optJSONArray("captionTracks")
-        return arr != null && arr.length() > 0
     }
 
     private fun parseCaptionTracks(playerJson: JSONObject): List<SubtitleTrackInfo> {
@@ -853,6 +1083,7 @@ class YouTubeInnerTubeExtractor(
 
     private data class InnerTubeProfile(
         val name: String,
+        val clientIdHeader: String,
         val version: String,
         val userAgent: String,
         val extraClientFields: Map<String, Any>,
@@ -868,9 +1099,12 @@ class YouTubeInnerTubeExtractor(
     companion object {
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
         private const val VISITOR_CACHE_TTL_MS = 30L * 60L * 1000L
-        private const val WEB_CLIENT_VERSION = "2.20250214.01.00"
-        private const val WEB_USER_AGENT =
-            "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
+        private const val WEB_CLIENT_VERSION = "2.20260301.00.00"
+        private const val ANDROID_CLIENT_VERSION = "20.10.38"
+        private const val DESKTOP_WEB_USER_AGENT =
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 Safari/537.36"
+        private const val ANDROID_USER_AGENT =
+            "com.google.android.youtube/20.10.38 (Linux; U; Android 14; en_US) gzip"
 
         private val urlExtractRegex = Regex("""https?://[^\s<>"]+""", RegexOption.IGNORE_CASE)
         private val ytPatterns = listOf(

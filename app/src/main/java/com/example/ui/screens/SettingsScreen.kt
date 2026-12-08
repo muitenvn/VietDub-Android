@@ -215,13 +215,13 @@ fun SettingsScreen(
                             .padding(end = 10.dp),
                     ) {
                         Text(
-                            text = "Giọng đọc hệ thống Android TTS",
+                            text = "Kho giọng đọc tiếng Việt miễn phí",
                             style = MaterialTheme.typography.titleSmall,
                             color = VietDubTextPrimary,
                         )
                         val count = uiState.availableVoices.count { it.isAvailableNow }
                         Text(
-                            text = "Đã tìm thấy $count giọng tiếng Việt sẵn trên máy.",
+                            text = "Sẵn sàng $count giọng miễn phí (đa nhân vật offline + Google trực tuyến).",
                             style = MaterialTheme.typography.bodySmall,
                             color = VietDubCyan,
                         )

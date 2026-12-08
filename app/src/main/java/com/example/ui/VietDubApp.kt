@@ -300,6 +300,9 @@ private fun VietDubTabContent(
 
         AppTab.RESULT -> ResultScreen(
             result = uiState.result,
+            availableVoices = uiState.availableVoices,
+            isPreviewingVoice = uiState.isPreviewingVoice,
+            previewingVoiceId = uiState.previewingVoiceId,
             onSearchQueryChange = viewModel::onSearchQueryChanged,
             onDisplayModeChange = viewModel::setResultDisplayMode,
             onExportModeChange = viewModel::setResultExportMode,
@@ -309,6 +312,12 @@ private fun VietDubTabContent(
             onSaveSrtWithSaf = {
                 onLaunchSafSave(viewModel.getSuggestedExportFileName())
             },
+            onAddCharacter = viewModel::addCharacterRole,
+            onRemoveCharacter = viewModel::removeCharacterRole,
+            onSelectCharacterVoice = viewModel::setCharacterVoice,
+            onCycleCueSpeaker = viewModel::cycleCueSpeaker,
+            onAutoSplitTwoRoles = viewModel::autoSplitDialogueAlternating,
+            onPreviewVoice = viewModel::previewSpecificVoice,
             onOriginalVolumeChange = viewModel::setOriginalAudioVolume,
             onDubbedVolumeChange = viewModel::setDubbedAudioVolume,
             onDuckingReleaseMsChange = viewModel::setDuckingReleaseMs,

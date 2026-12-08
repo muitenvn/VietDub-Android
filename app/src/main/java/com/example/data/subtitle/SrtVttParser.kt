@@ -14,6 +14,7 @@ object SrtVttParser {
     private val inlineTagRegex = Regex("""<[^>]+>""")
     private val vttCueSettingRegex = Regex("""\s+(align|position|line|size|vertical):[^\s]+""")
     private val plainTimestampLineRegex = Regex("""^\[?(\d{1,2}:)?(\d{1,2}):(\d{2})(?:[.,]\d{1,3})?]?\s*[-–:]?\s*(.+)$""")
+    private val standaloneTimestampLineRegex = Regex("""^\[?(\d{1,2}:)?(\d{1,2}):(\d{2})(?:[.,]\d{1,3})?]?$""")
 
     fun parseSubtitleContent(rawContent: String): List<SubtitleCue> {
         val cleaned = rawContent
@@ -25,7 +26,14 @@ object SrtVttParser {
 
         return when {
             cleaned.startsWith("{") && cleaned.contains("\"events\"") -> parseYouTubeJson3(cleaned)
-            cleaned.startsWith("<") && (cleaned.contains("<text") || cleaned.contains("<p ")) -> parseYouTubeXml(cleaned)
+            cleaned.startsWith("<") && (
+                cleaned.contains("<text", ignoreCase = true) ||
+                    cleaned.contains("<p ", ignoreCase = true) ||
+                    cleaned.contains("<p\t", ignoreCase = true) ||
+                    cleaned.contains("<timedtext", ignoreCase = true) ||
+                    cleaned.contains("<transcript", ignoreCase = true) ||
+                    cleaned.contains("<tt ", ignoreCase = true)
+                ) -> parseYouTubeXml(cleaned)
             cleaned.contains("-->") -> parseSrtOrVtt(cleaned)
             else -> parseTranscriptText(cleaned)
         }
@@ -96,27 +104,71 @@ object SrtVttParser {
             return normalizeAndDeduplicate(rawCues)
         }
 
-        // Định dạng srv3 / TTML: <p t="1200" d="3400">...</p>
+        // Định dạng srv3 (<p t="1200" d="3400">) hoặc TTML (<p begin="00:00:01.200" end="00:00:03.400"> / dur="2.2s")
         val pTagRegex = Regex("""<p\b([^>]*)>([\s\S]*?)</p>""", setOf(RegexOption.IGNORE_CASE))
         val attrTRegex = Regex("""\bt="(\d+)"""")
         val attrDRegex = Regex("""\bd="(\d+)"""")
+        val attrBeginRegex = Regex("""\bbegin="([^"]+)"""")
+        val attrEndRegex = Regex("""\bend="([^"]+)"""")
+        val attrTtmlDurRegex = Regex("""\bdur="([^"]+)"""")
         for (match in pTagRegex.findAll(xml)) {
             val attrs = match.groupValues[1]
             val body = cleanCueText(match.groupValues[2])
             if (body.isBlank()) continue
-            val startMs = attrTRegex.find(attrs)?.groupValues?.get(1)?.toLongOrNull() ?: continue
-            val durMs = attrDRegex.find(attrs)?.groupValues?.get(1)?.toLongOrNull() ?: 2500L
-            rawCues.add(
-                SubtitleCue(
-                    index = rawCues.size + 1,
-                    startMs = startMs,
-                    endMs = startMs + max(500L, durMs),
-                    originalText = body,
+            val tMs = attrTRegex.find(attrs)?.groupValues?.get(1)?.toLongOrNull()
+            if (tMs != null) {
+                val durMs = attrDRegex.find(attrs)?.groupValues?.get(1)?.toLongOrNull() ?: 2500L
+                rawCues.add(
+                    SubtitleCue(
+                        index = rawCues.size + 1,
+                        startMs = tMs,
+                        endMs = tMs + max(500L, durMs),
+                        originalText = body,
+                    )
                 )
-            )
+            } else {
+                val beginStr = attrBeginRegex.find(attrs)?.groupValues?.get(1) ?: continue
+                val startMs = parseTtmlTimeMs(beginStr) ?: continue
+                val endStr = attrEndRegex.find(attrs)?.groupValues?.get(1)
+                val durStr = attrTtmlDurRegex.find(attrs)?.groupValues?.get(1)
+                val endMs = when {
+                    endStr != null -> parseTtmlTimeMs(endStr) ?: (startMs + 2500L)
+                    durStr != null -> startMs + (parseTtmlTimeMs(durStr) ?: 2500L)
+                    else -> startMs + 2500L
+                }
+                rawCues.add(
+                    SubtitleCue(
+                        index = rawCues.size + 1,
+                        startMs = startMs,
+                        endMs = max(startMs + 500L, endMs),
+                        originalText = body,
+                    )
+                )
+            }
         }
 
         return normalizeAndDeduplicate(rawCues)
+    }
+
+    private fun parseTtmlTimeMs(raw: String): Long? {
+        val trimmed = raw.trim().lowercase(Locale.US)
+        if (trimmed.isEmpty()) return null
+        if (trimmed.endsWith("ms")) {
+            return trimmed.removeSuffix("ms").toDoubleOrNull()?.toLong()
+        }
+        if (trimmed.endsWith("s") && !trimmed.contains(":")) {
+            return trimmed.removeSuffix("s").toDoubleOrNull()?.let { (it * 1000.0).toLong() }
+        }
+        val colonMatch = Regex("""^(?:(\d{1,2}):)?(\d{1,2}):(\d{2})(?:[.,](\d{1,3}))?$""").matchEntire(trimmed)
+        if (colonMatch != null) {
+            return parseTimestampGroups(
+                colonMatch.groupValues[1],
+                colonMatch.groupValues[2],
+                colonMatch.groupValues[3],
+                colonMatch.groupValues[4].ifEmpty { "0" },
+            )
+        }
+        return trimmed.toDoubleOrNull()?.let { (it * 1000.0).toLong() }
     }
 
     fun parseSrtOrVtt(content: String): List<SubtitleCue> {
@@ -172,7 +224,36 @@ object SrtVttParser {
         val lines = content.split("\n").map { it.trim() }.filter { it.isNotEmpty() }
         if (lines.isEmpty()) return emptyList()
 
-        // Kiểm tra xem người dùng có dán bản chép lời kèm mốc [00:12] / 00:12 hay không
+        // Kiểm tra định dạng bản chép lời YouTube dán tay (mốc thời gian ở 1 dòng riêng, nội dung ở dòng kế tiếp):
+        // VD: "0:00\nXin chào các bạn\n0:04\nHôm nay..."
+        val twoLinePairs = mutableListOf<Pair<Long, String>>()
+        var lineIdx = 0
+        while (lineIdx < lines.size) {
+            val tsMatch = standaloneTimestampLineRegex.matchEntire(lines[lineIdx])
+            if (tsMatch != null) {
+                val h = tsMatch.groupValues[1].removeSuffix(":").toLongOrNull() ?: 0L
+                val m = tsMatch.groupValues[2].toLongOrNull() ?: 0L
+                val s = tsMatch.groupValues[3].toLongOrNull() ?: 0L
+                val startMs = (h * 3600L + m * 60L + s) * 1000L
+                lineIdx++
+                val textParts = mutableListOf<String>()
+                while (lineIdx < lines.size && standaloneTimestampLineRegex.matchEntire(lines[lineIdx]) == null) {
+                    textParts.add(lines[lineIdx])
+                    lineIdx++
+                }
+                val combined = cleanCueText(textParts.joinToString(" "))
+                if (combined.isNotBlank()) {
+                    twoLinePairs.add(startMs to combined)
+                }
+            } else {
+                lineIdx++
+            }
+        }
+        if (twoLinePairs.size >= 2) {
+            return buildCuesFromTimestampedPairs(twoLinePairs)
+        }
+
+        // Kiểm tra xem người dùng có dán bản chép lời kèm mốc trên cùng 1 dòng ([00:12] / 00:12 Nội dung)
         val timestampedPairs = mutableListOf<Pair<Long, String>>()
         for (line in lines) {
             val match = plainTimestampLineRegex.find(line)
@@ -188,21 +269,7 @@ object SrtVttParser {
         }
 
         if (timestampedPairs.size >= max(1, lines.size / 2)) {
-            return timestampedPairs.mapIndexed { idx, (startMs, text) ->
-                val nextStart = timestampedPairs.getOrNull(idx + 1)?.first
-                val estimatedEnd = startMs + estimateDurationMs(text)
-                val endMs = if (nextStart != null && nextStart > startMs + 400L) {
-                    minOf(nextStart, startMs + 10_000L)
-                } else {
-                    estimatedEnd
-                }
-                SubtitleCue(
-                    index = idx + 1,
-                    startMs = startMs,
-                    endMs = max(startMs + 600L, endMs),
-                    originalText = text,
-                )
-            }
+            return buildCuesFromTimestampedPairs(timestampedPairs)
         }
 
         // Văn bản thuần: tách theo dòng (hoặc câu nếu là 1 đoạn dài), tạo mốc thời gian tuần tự ước lượng
@@ -226,6 +293,24 @@ object SrtVttParser {
             )
             cursorMs += dur + 150L
             cue
+        }
+    }
+
+    private fun buildCuesFromTimestampedPairs(pairs: List<Pair<Long, String>>): List<SubtitleCue> {
+        return pairs.mapIndexed { idx, (startMs, text) ->
+            val nextStart = pairs.getOrNull(idx + 1)?.first
+            val estimatedEnd = startMs + estimateDurationMs(text)
+            val endMs = if (nextStart != null && nextStart > startMs + 400L) {
+                minOf(nextStart, startMs + 10_000L)
+            } else {
+                estimatedEnd
+            }
+            SubtitleCue(
+                index = idx + 1,
+                startMs = startMs,
+                endMs = max(startMs + 600L, endMs),
+                originalText = text,
+            )
         }
     }
 

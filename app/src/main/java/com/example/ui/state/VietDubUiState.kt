@@ -1,6 +1,7 @@
 package com.example.ui.state
 
 import com.example.data.storage.UserSettings
+import com.example.domain.model.CharacterRole
 import com.example.domain.model.InputSourceTab
 import com.example.domain.model.ResultDisplayMode
 import com.example.domain.model.SrtExportMode
@@ -53,6 +54,7 @@ data class ProcessingUiState(
 data class ResultUiState(
     val metadata: VideoMetadata? = null,
     val cues: List<SubtitleCue> = emptyList(),
+    val characters: List<CharacterRole> = emptyList(),
     val extractorUsed: String = "",
     val searchQuery: String = "",
     val displayMode: ResultDisplayMode = ResultDisplayMode.BILINGUAL,
@@ -96,6 +98,7 @@ data class VietDubUiState(
     val settings: UserSettings = UserSettings(),
     val availableVoices: List<VoiceOption> = emptyList(),
     val isPreviewingVoice: Boolean = false,
+    val previewingVoiceId: String? = null,
     val processing: ProcessingUiState = ProcessingUiState(),
     val result: ResultUiState = ResultUiState(),
     val snackbarMessage: String? = null,

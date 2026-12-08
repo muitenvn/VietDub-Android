@@ -61,14 +61,14 @@ class CompositeSubtitleExtractor(
                 throw e
             } catch (e: VietDubException.NoNetwork) {
                 throw e
-            } catch (e: VietDubException.RateLimited) {
-                throw e
             } catch (primaryError: VietDubException) {
-                onStatus("InnerTube chưa lấy được phụ đề, đang thử dự phòng bằng yt-dlp cục bộ...")
+                onStatus("InnerTube chưa lấy được phụ đề/bản chép lời, đang thử dự phòng bằng yt-dlp cục bộ...")
                 try {
                     youtubeDlExtractor.extract(cleanUrl, preferredSourceLang, onStatus)
                 } catch (e: CancellationException) {
                     throw e
+                } catch (fallbackError: VietDubException.NoSubtitlesAvailable) {
+                    throw fallbackError
                 } catch (_: Exception) {
                     throw primaryError
                 }

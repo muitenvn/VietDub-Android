@@ -54,10 +54,14 @@ import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
 import com.example.R
 import com.example.data.subtitle.SrtVttParser
+import com.example.domain.model.CharacterRole
 import com.example.domain.model.ResultDisplayMode
 import com.example.domain.model.SrtExportMode
 import com.example.domain.model.SubtitleCue
 import com.example.domain.model.VideoMetadata
+import com.example.domain.model.VoiceOption
+import com.example.ui.components.CharacterCastCard
+import com.example.ui.components.SpeakerAssignChip
 import com.example.ui.components.StatusPill
 import com.example.ui.components.TonalFlatCard
 import com.example.ui.components.TonalSegmentedRow
@@ -84,11 +88,20 @@ import kotlin.math.roundToLong
 @Composable
 fun ResultScreen(
     result: ResultUiState,
+    availableVoices: List<VoiceOption>,
+    isPreviewingVoice: Boolean,
+    previewingVoiceId: String?,
     onSearchQueryChange: (String) -> Unit,
     onDisplayModeChange: (ResultDisplayMode) -> Unit,
     onExportModeChange: (SrtExportMode) -> Unit,
     onQuickSaveSrt: () -> Unit,
     onSaveSrtWithSaf: () -> Unit,
+    onAddCharacter: () -> Unit,
+    onRemoveCharacter: (String) -> Unit,
+    onSelectCharacterVoice: (roleId: String, voiceId: String) -> Unit,
+    onCycleCueSpeaker: (cueIndex: Int) -> Unit,
+    onAutoSplitTwoRoles: () -> Unit,
+    onPreviewVoice: (VoiceOption) -> Unit,
     onOriginalVolumeChange: (Float) -> Unit,
     onDubbedVolumeChange: (Float) -> Unit,
     onDuckingReleaseMsChange: (Long) -> Unit,
@@ -189,6 +202,25 @@ fun ResultScreen(
                         onExportModeChange = onExportModeChange,
                         onQuickSaveSrt = onQuickSaveSrt,
                         onSaveSrtWithSaf = onSaveSrtWithSaf,
+                    )
+                }
+
+                // Khối phân vai giọng đọc riêng cho từng nhân vật
+                item(key = "character_cast_card") {
+                    val cueCountBySpeaker = result.cues.groupingBy { it.speakerId }.eachCount()
+                    CharacterCastCard(
+                        characters = result.characters,
+                        cueCountBySpeaker = cueCountBySpeaker,
+                        availableVoices = availableVoices,
+                        isPreviewingVoice = isPreviewingVoice,
+                        previewingVoiceId = previewingVoiceId,
+                        isBusy = result.isDubbingMp4,
+                        canAutoSplit = result.cues.size >= 2,
+                        onAddCharacter = onAddCharacter,
+                        onRemoveCharacter = onRemoveCharacter,
+                        onSelectCharacterVoice = onSelectCharacterVoice,
+                        onPreviewVoice = onPreviewVoice,
+                        onAutoSplitTwoRoles = onAutoSplitTwoRoles,
                     )
                 }
 
@@ -296,12 +328,17 @@ fun ResultScreen(
                         }
                     }
                 } else {
+                    val roleById = result.characters.associateBy { it.id }
+                    val defaultRole = result.characters.firstOrNull()
                     items(
                         items = filtered,
                         key = { "${it.index}_${it.startMs}" },
                     ) { cue ->
                         SubtitleCueItemCard(
                             cue = cue,
+                            role = roleById[cue.speakerId] ?: defaultRole,
+                            canChangeSpeaker = !result.isDubbingMp4,
+                            onCycleSpeaker = { onCycleCueSpeaker(cue.index) },
                             showBilingual = result.displayMode == ResultDisplayMode.BILINGUAL,
                         )
                     }
@@ -884,6 +921,9 @@ private fun DubbingMp4Card(
 @Composable
 private fun SubtitleCueItemCard(
     cue: SubtitleCue,
+    role: CharacterRole?,
+    canChangeSpeaker: Boolean,
+    onCycleSpeaker: () -> Unit,
     showBilingual: Boolean,
 ) {
     Column(
@@ -900,11 +940,25 @@ private fun SubtitleCueItemCard(
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Text(
-                text = "#${cue.index}",
-                style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFontFamily),
-                color = VietDubAccent,
-            )
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.weight(1f),
+            ) {
+                Text(
+                    text = "#${cue.index}",
+                    style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFontFamily),
+                    color = VietDubAccent,
+                )
+                if (role != null) {
+                    SpeakerAssignChip(
+                        role = role,
+                        enabled = canChangeSpeaker,
+                        onClick = onCycleSpeaker,
+                        modifier = Modifier.testTag("cue_speaker_chip_${cue.index}"),
+                    )
+                }
+            }
             Text(
                 text = "${SrtVttParser.formatTimestampShort(cue.startMs)} → ${SrtVttParser.formatTimestampShort(cue.endMs)}",
                 style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFontFamily),
