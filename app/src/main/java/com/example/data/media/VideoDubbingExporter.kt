@@ -89,16 +89,40 @@ class VideoDubbingExporter(
         currentCoroutineContext().ensureActive()
 
         targetDir.mkdirs()
+        val isYouTube = url.contains("youtube.com", ignoreCase = true) ||
+            url.contains("youtu.be", ignoreCase = true)
+
+        if (isYouTube) {
+            val antiBotAttempt = runCatching {
+                executeDownloadMp4(url, targetDir, useAntiBotClients = true, onProgress = onProgress)
+            }
+            antiBotAttempt.getOrNull()?.let { return@withContext it }
+            val err = antiBotAttempt.exceptionOrNull()
+            if (err is CancellationException) throw err
+        }
+
+        executeDownloadMp4(url, targetDir, useAntiBotClients = false, onProgress = onProgress)
+    }
+
+    private fun executeDownloadMp4(
+        url: String,
+        targetDir: File,
+        useAntiBotClients: Boolean,
+        onProgress: (Float, String) -> Unit,
+    ): File {
         val processId = "vd_dl_${UUID.randomUUID()}"
         activeProcessId.set(processId)
         val outTemplate = "${targetDir.absolutePath}/source_video.%(ext)s"
 
-        try {
+        return try {
             onProgress(0.05f, "Đang tải video MP4 nguồn về máy để ghép lồng tiếng...")
             val request = YoutubeDLRequest(url).apply {
                 addOption("--no-playlist")
                 addOption("--no-warnings")
                 addOption("--socket-timeout", "25")
+                if (useAntiBotClients) {
+                    addOption("--extractor-args", "youtube:player_client=android_vr,tv_embedded,ios")
+                }
                 addOption("-f", "best[ext=mp4][vcodec^=avc1]/best[ext=mp4]/18/best")
                 addOption("-o", outTemplate)
             }
@@ -110,14 +134,12 @@ class VideoDubbingExporter(
                 }
             }
 
-            val downloaded = targetDir.listFiles()
+            targetDir.listFiles()
                 ?.filter { it.isFile && it.length() > 0L }
                 ?.maxByOrNull { it.length() }
                 ?: throw VietDubException.ExtractorFailed(
                     "Không tải được luồng video MP4 từ liên kết này. Bạn có thể bấm \"Chọn video từ máy (.mp4)\" để ghép trực tiếp."
                 )
-
-            downloaded
         } catch (e: YoutubeDL.CanceledException) {
             throw CancellationException("Đã hủy tải video nguồn.", e)
         } catch (e: VietDubException) {
