@@ -15,6 +15,7 @@ import com.example.data.subtitle.YouTubeInnerTubeExtractor
 import com.example.data.subtitle.YoutubeDlSubtitleExtractor
 import com.example.data.translation.FreeGoogleTranslationProvider
 import com.example.data.tts.AndroidSystemTtsProvider
+import com.example.data.tts.TtsTextSanitizer
 import com.example.domain.model.DubbedAudioSegment
 import com.example.domain.model.InputSourceTab
 import com.example.domain.model.ResultDisplayMode
@@ -36,6 +37,7 @@ import com.example.ui.state.ProcessingUiState
 import com.example.ui.state.ResultUiState
 import com.example.ui.state.VietDubUiState
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
@@ -72,6 +74,8 @@ class VietDubViewModel(
     private var mp4DubbingJob: Job? = null
     private var pendingDubbedMp4File: File? = null
     private var activeDubbingWorkDir: File? = null
+    private var cachedSourceVideoUrl: String? = null
+    private var cachedSourceVideoFile: File? = null
 
     init {
         observeSettings()
@@ -282,6 +286,9 @@ class VietDubViewModel(
         cancelPreviousQuietly()
         val settings = _uiState.value.settings
         val cleanUrl = YouTubeInnerTubeExtractor.extractFirstUrl(trimmed)
+        if (cachedSourceVideoUrl != null && cachedSourceVideoUrl != (cleanUrl ?: trimmed)) {
+            clearCachedSourceVideo()
+        }
 
         _uiState.update { state ->
             state.copy(
@@ -401,6 +408,7 @@ class VietDubViewModel(
         }
 
         cancelPreviousQuietly()
+        clearCachedSourceVideo()
         val settings = _uiState.value.settings
         val title = fileName?.substringBeforeLast('.')?.ifBlank { "Phụ đề cục bộ" } ?: "Bản chép lời dán tay"
 
@@ -756,7 +764,7 @@ class VietDubViewModel(
                 }
 
                 val (sourceVideoFile, segments) = coroutineScope {
-                    val videoDeferred = async {
+                    val videoDeferred = async(Dispatchers.IO) {
                         if (!localUriStr.isNullOrBlank()) {
                             updatePrepProgress("Đang đọc video nguồn từ thiết bị...")
                             videoDubbingExporter.copyLocalVideoToCache(
@@ -767,25 +775,51 @@ class VietDubViewModel(
                                 updatePrepProgress("Đã nạp video nguồn. Đang hoàn tất tạo giọng đọc...")
                             }
                         } else {
-                            videoDubbingExporter.downloadSourceMp4(
-                                url = sourceUrl,
-                                targetDir = File(workDir, "src"),
-                                onProgress = { frac, msg ->
-                                    videoFrac = frac.coerceIn(0f, 1f)
-                                    updatePrepProgress(msg)
-                                },
-                            ).also {
+                            val existingCache = cachedSourceVideoFile
+                            if (
+                                cachedSourceVideoUrl == sourceUrl &&
+                                existingCache != null &&
+                                existingCache.exists() &&
+                                existingCache.length() > 10_000L
+                            ) {
                                 videoFrac = 1f
+                                updatePrepProgress("Dùng lại video nguồn đã tải sẵn trên máy...")
+                                existingCache
+                            } else {
+                                clearCachedSourceVideo()
+                                val persistentVideoDir = File(cacheRootDir, "source_video_cache").apply { mkdirs() }
+                                videoDubbingExporter.downloadSourceMp4(
+                                    url = sourceUrl,
+                                    targetDir = persistentVideoDir,
+                                    onProgress = { frac, msg ->
+                                        videoFrac = frac.coerceIn(0f, 1f)
+                                        updatePrepProgress(msg)
+                                    },
+                                ).also { downloaded ->
+                                    cachedSourceVideoUrl = sourceUrl
+                                    cachedSourceVideoFile = downloaded
+                                    videoFrac = 1f
+                                }
                             }
                         }
                     }
 
-                    val ttsDeferred = async {
+                    val ttsDeferred = async(Dispatchers.IO) {
                         val ttsDir = File(workDir, "tts").apply { mkdirs() }
                         val list = ArrayList<DubbedAudioSegment>(cuesToDub.size)
+                        // Hiệu chuẩn tốc độ đọc thực tế của giọng Android bằng trung bình trượt (EMA)
+                        // giúp giảm mạnh số câu phải tổng hợp lại lần 2.
+                        var estimatedMsPerChar = 68f
+
                         for ((idx, cue) in cuesToDub.withIndex()) {
                             coroutineContext.ensureActive()
-                            val textToSpeak = cue.translatedText.ifBlank { cue.originalText }.trim()
+                            val rawText = cue.translatedText.ifBlank { cue.originalText }.trim()
+                            val textToSpeak = TtsTextSanitizer.sanitizeForSpeech(rawText)
+                            if (textToSpeak.isBlank()) {
+                                ttsFrac = (idx + 1).toFloat() / cuesToDub.size.toFloat()
+                                continue
+                            }
+
                             val wavOut = File(ttsDir, "cue_${cue.index}_${idx}.wav")
 
                             val cueDurationMs = (cue.endMs - cue.startMs).coerceAtLeast(350L)
@@ -798,10 +832,9 @@ class VietDubViewModel(
 
                             var targetRate = baseSpeed
                             if (autoFitSpeed) {
-                                // Ước lượng thời gian đọc ở tốc độ 1.0x (~70ms/ký tự + 140ms ngắt câu)
-                                val est1xMs = (textToSpeak.length * 70L) + 140L
+                                val est1xMs = (textToSpeak.length * estimatedMsPerChar).toLong() + 120L
                                 val neededRate = est1xMs.toFloat() / availableWindowMs.toFloat()
-                                targetRate = max(baseSpeed, neededRate).coerceIn(0.8f, 1.85f)
+                                targetRate = max(baseSpeed, neededRate).coerceIn(0.8f, 1.90f)
                             }
 
                             ttsFrac = idx.toFloat() / cuesToDub.size.toFloat()
@@ -814,20 +847,32 @@ class VietDubViewModel(
                                 speechRate = targetRate,
                                 outputFilePath = wavOut.absolutePath,
                             )
+                            if (wavPath.isBlank()) {
+                                continue
+                            }
 
-                            // Nếu bật tự khớp thời gian và câu đọc thực tế vẫn dài hơn khung cho phép -> đọc lại nhanh hơn
-                            if (autoFitSpeed && targetRate < 1.95f) {
+                            // Cập nhật hệ số ms/ký tự thực tế và chỉ tổng hợp lại khi thực sự vượt khung đáng kể
+                            if (autoFitSpeed) {
                                 val actualMs = readWavDurationMs(File(wavPath))
-                                if (actualMs > (availableWindowMs * 1.06f).toLong()) {
+                                if (actualMs > 180L && textToSpeak.length >= 6) {
+                                    val observed1xMsPerChar =
+                                        ((actualMs - 110L).coerceAtLeast(80L) * targetRate) / textToSpeak.length.toFloat()
+                                    val clampedObserved = observed1xMsPerChar.coerceIn(35f, 130f)
+                                    estimatedMsPerChar = (estimatedMsPerChar * 0.70f) + (clampedObserved * 0.30f)
+                                }
+                                if (targetRate < 1.92f && actualMs > (availableWindowMs * 1.16f).toLong()) {
                                     val ratio = actualMs.toFloat() / availableWindowMs.toFloat()
                                     val adjustedRate = (targetRate * ratio).coerceIn(baseSpeed, 2.0f)
-                                    if (adjustedRate > targetRate + 0.08f) {
-                                        wavPath = ttsProvider.synthesizeToFile(
+                                    if (adjustedRate > targetRate + 0.10f) {
+                                        val retriedPath = ttsProvider.synthesizeToFile(
                                             text = textToSpeak,
                                             voice = selectedVoice,
                                             speechRate = adjustedRate,
                                             outputFilePath = wavOut.absolutePath,
                                         )
+                                        if (retriedPath.isNotBlank()) {
+                                            wavPath = retriedPath
+                                        }
                                     }
                                 }
                             }
@@ -842,6 +887,11 @@ class VietDubViewModel(
                             )
                         }
                         ttsFrac = 1f
+                        if (list.isEmpty()) {
+                            throw VietDubException.ExtractorFailed(
+                                "Không còn câu thoại hợp lệ để lồng tiếng sau khi lọc ký tự nền/âm nhạc."
+                            )
+                        }
                         list
                     }
 
@@ -1087,10 +1137,18 @@ class VietDubViewModel(
         activeJob = null
     }
 
+    private fun clearCachedSourceVideo() {
+        cachedSourceVideoUrl = null
+        runCatching { cachedSourceVideoFile?.delete() }
+        cachedSourceVideoFile = null
+        runCatching { File(cacheRootDir, "source_video_cache").deleteRecursively() }
+    }
+
     override fun onCleared() {
         super.onCleared()
         cancelPreviousQuietly()
         cancelDubbingInternal()
+        clearCachedSourceVideo()
         ttsProvider.release()
     }
 

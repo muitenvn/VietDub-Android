@@ -5,9 +5,14 @@ import com.example.domain.model.VietDubException
 import com.example.domain.provider.TranslationProvider
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import okhttp3.Call
 import okhttp3.FormBody
@@ -15,11 +20,12 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONArray
 import java.io.IOException
-import java.util.concurrent.atomic.AtomicReference
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * Dịch phụ đề miễn phí trực tiếp từ thiết bị bằng Google Dịch (không cần khóa API).
- * Gom lô thông minh theo ký tự và giữ tuyệt đối đúng thứ tự/mốc thời gian từng câu.
+ * Gom lô thông minh và chạy song song tối đa 3 lô để tăng tốc ~2.5-3x nhưng vẫn lịch sự và giữ chuẩn mốc thời gian.
  */
 class FreeGoogleTranslationProvider(
     private val httpClient: OkHttpClient,
@@ -29,10 +35,11 @@ class FreeGoogleTranslationProvider(
     override val displayName: String = "Google Dịch miễn phí"
     override val requiresApiKey: Boolean = false
 
-    private val activeCall = AtomicReference<Call?>(null)
+    private val activeCalls = ConcurrentHashMap.newKeySet<Call>()
 
     fun cancelActive() {
-        activeCall.getAndSet(null)?.cancel()
+        activeCalls.forEach { runCatching { it.cancel() } }
+        activeCalls.clear()
     }
 
     override suspend fun translateCues(
@@ -46,7 +53,7 @@ class FreeGoogleTranslationProvider(
         val normalizedSrc = sourceLang.ifBlank { "auto" }
         val normalizedTarget = targetLang.ifBlank { "vi" }
 
-        // Nếu nguồn trùng đích (ví dụ phụ đề đã là tiếng Việt), giữ nguyên nhanh không cần gọi mạng
+        // Nếu nguồn trùng đích (ví dụ phụ đề đã là tiếng Việt), giữ nguyên ngay không cần gọi mạng
         if (!normalizedSrc.equals("auto", ignoreCase = true) &&
             normalizedSrc.substringBefore("-").equals(normalizedTarget.substringBefore("-"), ignoreCase = true)
         ) {
@@ -55,41 +62,45 @@ class FreeGoogleTranslationProvider(
         }
 
         val batches = createBatches(cues)
-        val translatedResults = ArrayList<SubtitleCue>(cues.size)
-        var doneCount = 0
+        val completedCount = AtomicInteger(0)
+        val semaphore = Semaphore(MAX_CONCURRENT_BATCHES)
 
         onProgress(0, cues.size, "Đang dịch 0/${cues.size} câu bằng Google Dịch miễn phí...")
 
-        for ((batchIdx, batch) in batches.withIndex()) {
-            currentCoroutineContext().ensureActive()
-
-            val translatedTexts = translateBatchPreservingAlignment(
-                batch = batch,
-                sourceLang = normalizedSrc,
-                targetLang = normalizedTarget,
-            )
-
-            for (i in batch.indices) {
-                val cue = batch[i]
-                val translated = translatedTexts.getOrElse(i) { cue.originalText }.trim()
-                translatedResults.add(
-                    cue.copy(translatedText = translated.ifBlank { cue.originalText })
-                )
-            }
-
-            doneCount += batch.size
-            onProgress(
-                doneCount,
-                cues.size,
-                "Đang dịch câu $doneCount/${cues.size} (lô ${batchIdx + 1}/${batches.size})..."
-            )
-
-            if (batchIdx < batches.lastIndex) {
-                delay(BATCH_PAUSE_MS)
-            }
+        val batchResults: List<List<SubtitleCue>> = coroutineScope {
+            batches.mapIndexed { batchIdx, batch ->
+                async {
+                    if (batchIdx in 1 until MAX_CONCURRENT_BATCHES) {
+                        delay(batchIdx * 90L)
+                    }
+                    semaphore.withPermit {
+                        currentCoroutineContext().ensureActive()
+                        val translatedTexts = translateBatchPreservingAlignment(
+                            batch = batch,
+                            sourceLang = normalizedSrc,
+                            targetLang = normalizedTarget,
+                        )
+                        val mapped = batch.indices.map { i ->
+                            val cue = batch[i]
+                            val translated = translatedTexts.getOrElse(i) { cue.originalText }.trim()
+                            cue.copy(translatedText = translated.ifBlank { cue.originalText })
+                        }
+                        val done = completedCount.addAndGet(batch.size)
+                        onProgress(
+                            done,
+                            cues.size,
+                            "Đang dịch câu $done/${cues.size}..."
+                        )
+                        if (batchIdx < batches.lastIndex) {
+                            delay(BATCH_PAUSE_MS)
+                        }
+                        mapped
+                    }
+                }
+            }.awaitAll()
         }
 
-        translatedResults
+        batchResults.flatten()
     }
 
     private suspend fun translateBatchPreservingAlignment(
@@ -114,7 +125,15 @@ class FreeGoogleTranslationProvider(
             return splitLines
         }
 
-        // Nếu số dòng bị gộp/tách do câu dài, dịch lẻ từng câu trong lô đó để không bao giờ lệch mốc thời gian
+        // Nếu lệch số dòng, chia đôi lô để thử lại trước khi phải dịch lẻ từng câu
+        if (batch.size >= 4) {
+            val mid = batch.size / 2
+            val left = translateBatchPreservingAlignment(batch.subList(0, mid), sourceLang, targetLang)
+            val right = translateBatchPreservingAlignment(batch.subList(mid, batch.size), sourceLang, targetLang)
+            return left + right
+        }
+
+        // Dịch lẻ các câu còn lại để bảo đảm 100% chuẩn mốc thời gian
         val fallback = mutableListOf<String>()
         for (line in sanitizedLines) {
             currentCoroutineContext().ensureActive()
@@ -153,7 +172,7 @@ class FreeGoogleTranslationProvider(
                 .build()
 
             val call = httpClient.newCall(request)
-            activeCall.set(call)
+            activeCalls.add(call)
             try {
                 call.execute().use { response ->
                     when {
@@ -186,7 +205,7 @@ class FreeGoogleTranslationProvider(
                         e
                     )
                 }
-                delay(500L * attempt)
+                delay(400L * attempt)
             } catch (e: VietDubException) {
                 throw e
             } catch (e: Exception) {
@@ -195,7 +214,7 @@ class FreeGoogleTranslationProvider(
                     e
                 )
             } finally {
-                activeCall.compareAndSet(call, null)
+                activeCalls.remove(call)
             }
         }
 
@@ -243,10 +262,11 @@ class FreeGoogleTranslationProvider(
     }
 
     companion object {
-        private const val MAX_BATCH_CHARS = 1350
-        private const val MAX_BATCH_CUES = 16
-        private const val BATCH_PAUSE_MS = 180L
-        private const val SINGLE_FALLBACK_PAUSE_MS = 120L
+        private const val MAX_CONCURRENT_BATCHES = 3
+        private const val MAX_BATCH_CHARS = 2400
+        private const val MAX_BATCH_CUES = 28
+        private const val BATCH_PAUSE_MS = 80L
+        private const val SINGLE_FALLBACK_PAUSE_MS = 90L
         private const val MAX_RETRIES = 2
     }
 }

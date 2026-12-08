@@ -31,6 +31,11 @@ class YouTubeInnerTubeExtractor(
 
     private val activeCall = AtomicReference<Call?>(null)
 
+    @Volatile
+    private var cachedVisitorData: String? = null
+    @Volatile
+    private var cachedVisitorTimestampMs: Long = 0L
+
     override fun canHandle(url: String): Boolean = extractVideoId(url) != null
 
     override fun cancelActive() {
@@ -45,24 +50,15 @@ class YouTubeInnerTubeExtractor(
         val videoId = extractVideoId(url)
             ?: throw VietDubException.InvalidUrl("Liên kết không phải video YouTube hợp lệ.")
 
-        onStatus("Đang khởi tạo phiên kết nối YouTube an toàn...")
+        onStatus("Đang kết nối nhanh tới YouTube bằng mạng điện thoại...")
         currentCoroutineContext().ensureActive()
-        val visitorData = runCatching { fetchVisitorData(videoId) }.getOrNull()
 
-        // Bước 1: Ưu tiên lấy Bản chép lời (Transcript) trực tiếp qua YouTube Transcript API
-        onStatus("Đang ưu tiên lấy bản chép lời trực tiếp từ YouTube...")
-        currentCoroutineContext().ensureActive()
-        val transcriptResult = runCatching {
-            fetchTranscriptViaApi(videoId, preferredSourceLang, visitorData)
-        }.getOrElse { err ->
-            if (err is VietDubException.RateLimited) throw err
-            null
-        }
+        val visitorData = getOrFetchVisitorData(videoId)
 
-        onStatus("Đang lấy thông tin video từ YouTube...")
         var playerJson: JSONObject? = null
         var lastPlayabilityError: String? = null
 
+        // Thử các client nhanh & ổn định nhất trước (thường thành công ngay ở lần gọi đầu tiên ~0.5s)
         val profiles = listOf(
             InnerTubeProfile(
                 name = "ANDROID_VR",
@@ -89,16 +85,6 @@ class YouTubeInnerTubeExtractor(
                 embedUrl = "https://www.youtube.com/watch?v=$videoId",
             ),
             InnerTubeProfile(
-                name = "ANDROID",
-                version = "20.10.38",
-                userAgent = "com.google.android.youtube/20.10.38 (Linux; U; Android 14; en_US)",
-                extraClientFields = mapOf(
-                    "androidSdkVersion" to 34,
-                    "hl" to "en",
-                    "gl" to "US",
-                ),
-            ),
-            InnerTubeProfile(
                 name = "IOS",
                 version = "20.10.4",
                 userAgent = "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_1 like Mac OS X)",
@@ -110,10 +96,11 @@ class YouTubeInnerTubeExtractor(
                 ),
             ),
             InnerTubeProfile(
-                name = "WEB",
-                version = WEB_CLIENT_VERSION,
-                userAgent = WEB_USER_AGENT,
+                name = "ANDROID",
+                version = "20.10.38",
+                userAgent = "com.google.android.youtube/20.10.38 (Linux; U; Android 14; en_US)",
                 extraClientFields = mapOf(
+                    "androidSdkVersion" to 34,
                     "hl" to "en",
                     "gl" to "US",
                 ),
@@ -127,9 +114,11 @@ class YouTubeInnerTubeExtractor(
                 val playability = candidate.optJSONObject("playabilityStatus")
                 val status = playability?.optString("status").orEmpty()
                 val hasCaptions = hasCaptionTracks(candidate)
-                if (hasCaptions || status.equals("OK", ignoreCase = true)) {
+                if (hasCaptions) {
                     playerJson = candidate
-                    if (hasCaptions) break
+                    break
+                } else if (status.equals("OK", ignoreCase = true) && playerJson == null) {
+                    playerJson = candidate
                 } else if (status.isNotBlank()) {
                     lastPlayabilityError = playability?.optString("reason")
                         ?.takeIf { it.isNotBlank() }
@@ -138,50 +127,82 @@ class YouTubeInnerTubeExtractor(
             }
         }
 
-        // Dự phòng đọc trang watch HTML nếu InnerTube chưa trả captionTracks
-        if (playerJson == null || !hasCaptionTracks(playerJson)) {
-            currentCoroutineContext().ensureActive()
-            if (transcriptResult == null) {
-                onStatus("Đang kiểm tra thêm dữ liệu phụ đề từ trang YouTube...")
+        // Bước 1: Nếu player trả về danh sách phụ đề (ưu tiên phụ đề thủ công chuẩn câu trước ASR) -> tải ngay!
+        val tracks = playerJson?.let { parseCaptionTracks(it) }.orEmpty()
+        val videoDetails = playerJson?.optJSONObject("videoDetails")
+
+        if (tracks.isNotEmpty()) {
+            val orderedTracks = orderTracksByPriority(tracks, preferredSourceLang)
+            var selectedTrack: SubtitleTrackInfo? = null
+            var cues: List<SubtitleCue> = emptyList()
+
+            for (track in orderedTracks.take(4)) {
+                currentCoroutineContext().ensureActive()
+                val captionBaseUrl = track.url ?: continue
+                onStatus("Đang tải phụ đề (${track.displayName})...")
+                val parsed = downloadAndParseTrack(captionBaseUrl)
+                if (parsed.isNotEmpty()) {
+                    selectedTrack = track
+                    cues = SubtitleCueMerger.mergeFragmentedCues(parsed, isAutoGenerated = track.isAutoGenerated)
+                    break
+                }
             }
-            val webFallback = fetchFromWatchHtml(videoId)
-            if (webFallback != null && (playerJson == null || hasCaptionTracks(webFallback))) {
-                playerJson = webFallback
+
+            if (cues.isNotEmpty() && selectedTrack != null) {
+                val title = videoDetails?.optString("title")?.takeIf { it.isNotBlank() } ?: "Video YouTube ($videoId)"
+                val author = videoDetails?.optString("author")?.takeIf { it.isNotBlank() }
+                val durationSec = videoDetails?.optString("lengthSeconds")?.toLongOrNull()
+                val thumbUrl = extractBestThumbnail(videoDetails) ?: "https://i.ytimg.com/vi/$videoId/hqdefault.jpg"
+                val metadata = VideoMetadata(
+                    sourceUrl = "https://www.youtube.com/watch?v=$videoId",
+                    videoId = videoId,
+                    title = title,
+                    author = author,
+                    durationSeconds = durationSec,
+                    thumbnailUrl = thumbUrl,
+                    platform = "YouTube",
+                    availableTracks = orderedTracks,
+                    selectedTrackLanguage = selectedTrack.languageCode,
+                    isAutoGenerated = selectedTrack.isAutoGenerated,
+                )
+                return@withContext ExtractedSubtitles(
+                    metadata = metadata,
+                    cues = cues,
+                    extractorUsed = displayName,
+                )
             }
         }
 
-        val videoDetails = playerJson?.optJSONObject("videoDetails")
-        val oembed = if (videoDetails == null && transcriptResult != null) {
-            runCatching { fetchOEmbedMetadata(videoId) }.getOrNull()
-        } else {
+        // Bước 2: Dự phòng Transcript API (chỉ gọi khi player chưa lấy được phụ đề) -> trả về ngay kèm oEmbed
+        onStatus("Đang thử lấy bản chép lời trực tiếp qua YouTube Transcript API...")
+        currentCoroutineContext().ensureActive()
+        val transcriptResult = runCatching {
+            fetchTranscriptViaApi(videoId, preferredSourceLang, visitorData)
+        }.getOrElse { err ->
+            if (err is VietDubException.RateLimited) throw err
             null
         }
 
-        val title = videoDetails?.optString("title")?.takeIf { it.isNotBlank() }
-            ?: oembed?.optString("title")?.takeIf { it.isNotBlank() }
-            ?: "Video YouTube ($videoId)"
-        val author = videoDetails?.optString("author")?.takeIf { it.isNotBlank() }
-            ?: oembed?.optString("author_name")?.takeIf { it.isNotBlank() }
-        val durationSec = videoDetails?.optString("lengthSeconds")?.toLongOrNull()
-        val thumbUrl = extractBestThumbnail(videoDetails)
-            ?: oembed?.optString("thumbnail_url")?.takeIf { it.isNotBlank() }
-            ?: "https://i.ytimg.com/vi/$videoId/hqdefault.jpg"
-        val tracks = playerJson?.let { parseCaptionTracks(it) }.orEmpty()
-
-        // Nếu đã lấy được bản chép lời từ Transcript API -> trả về ngay kể cả khi player bị bot-check
         if (transcriptResult != null && transcriptResult.cues.isNotEmpty()) {
-            val available = if (tracks.isNotEmpty()) {
-                orderTracksByPriority(tracks, preferredSourceLang)
+            val oembed = if (videoDetails == null) {
+                runCatching { fetchOEmbedMetadata(videoId) }.getOrNull()
             } else {
-                listOf(
-                    SubtitleTrackInfo(
-                        languageCode = transcriptResult.languageCode,
-                        displayName = transcriptResult.displayName,
-                        isAutoGenerated = true,
-                        url = null,
-                    )
-                )
+                null
             }
+            val title = videoDetails?.optString("title")?.takeIf { it.isNotBlank() }
+                ?: oembed?.optString("title")?.takeIf { it.isNotBlank() }
+                ?: "Video YouTube ($videoId)"
+            val author = videoDetails?.optString("author")?.takeIf { it.isNotBlank() }
+                ?: oembed?.optString("author_name")?.takeIf { it.isNotBlank() }
+            val durationSec = videoDetails?.optString("lengthSeconds")?.toLongOrNull()
+            val thumbUrl = extractBestThumbnail(videoDetails)
+                ?: oembed?.optString("thumbnail_url")?.takeIf { it.isNotBlank() }
+                ?: "https://i.ytimg.com/vi/$videoId/hqdefault.jpg"
+
+            val mergedCues = SubtitleCueMerger.mergeFragmentedCues(
+                cues = transcriptResult.cues,
+                isAutoGenerated = true,
+            )
             val metadata = VideoMetadata(
                 sourceUrl = "https://www.youtube.com/watch?v=$videoId",
                 videoId = videoId,
@@ -190,18 +211,61 @@ class YouTubeInnerTubeExtractor(
                 durationSeconds = durationSec,
                 thumbnailUrl = thumbUrl,
                 platform = "YouTube",
-                availableTracks = available,
+                availableTracks = listOf(
+                    SubtitleTrackInfo(
+                        languageCode = transcriptResult.languageCode,
+                        displayName = transcriptResult.displayName,
+                        isAutoGenerated = true,
+                        url = null,
+                    )
+                ),
                 selectedTrackLanguage = transcriptResult.languageCode,
                 isAutoGenerated = true,
             )
             return@withContext ExtractedSubtitles(
                 metadata = metadata,
-                cues = transcriptResult.cues,
+                cues = mergedCues,
                 extractorUsed = "$displayName (Transcript API)",
             )
         }
 
-        val resolvedPlayer = playerJson ?: throw VietDubException.ExtractorFailed(
+        // Bước 3: Dự phòng cuối qua trang watch HTML
+        currentCoroutineContext().ensureActive()
+        onStatus("Đang kiểm tra thêm phụ đề từ trang web YouTube...")
+        val webFallback = fetchFromWatchHtml(videoId)
+        if (webFallback != null && hasCaptionTracks(webFallback)) {
+            val webTracks = orderTracksByPriority(parseCaptionTracks(webFallback), preferredSourceLang)
+            for (track in webTracks.take(3)) {
+                currentCoroutineContext().ensureActive()
+                val baseUrl = track.url ?: continue
+                val parsed = downloadAndParseTrack(baseUrl)
+                if (parsed.isNotEmpty()) {
+                    val webDetails = webFallback.optJSONObject("videoDetails")
+                    val title = webDetails?.optString("title")?.takeIf { it.isNotBlank() } ?: "Video YouTube ($videoId)"
+                    val author = webDetails?.optString("author")?.takeIf { it.isNotBlank() }
+                    val durationSec = webDetails?.optString("lengthSeconds")?.toLongOrNull()
+                    val thumbUrl = extractBestThumbnail(webDetails) ?: "https://i.ytimg.com/vi/$videoId/hqdefault.jpg"
+                    return@withContext ExtractedSubtitles(
+                        metadata = VideoMetadata(
+                            sourceUrl = "https://www.youtube.com/watch?v=$videoId",
+                            videoId = videoId,
+                            title = title,
+                            author = author,
+                            durationSeconds = durationSec,
+                            thumbnailUrl = thumbUrl,
+                            platform = "YouTube",
+                            availableTracks = webTracks,
+                            selectedTrackLanguage = track.languageCode,
+                            isAutoGenerated = track.isAutoGenerated,
+                        ),
+                        cues = SubtitleCueMerger.mergeFragmentedCues(parsed, isAutoGenerated = track.isAutoGenerated),
+                        extractorUsed = displayName,
+                    )
+                }
+            }
+        }
+
+        val resolvedPlayer = playerJson ?: webFallback ?: throw VietDubException.ExtractorFailed(
             lastPlayabilityError?.let { "YouTube từ chối phát video này: $it" }
                 ?: "Không đọc được thông tin video từ YouTube. Hãy kiểm tra lại liên kết hoặc thử chế độ dự phòng."
         )
@@ -217,56 +281,29 @@ class YouTubeInnerTubeExtractor(
             )
         }
 
-        // Bước 2: Dự phòng sang captionTracks (ưu tiên rãnh ASR/bản chép lời trước phụ đề thủ công)
-        if (tracks.isEmpty()) {
-            throw VietDubException.NoSubtitlesAvailable(
-                message = "Video \"$title\" không có phụ đề sẵn trên YouTube. Tính năng tự nhận dạng giọng nói offline sẽ có ở Giai đoạn 4 — hiện tại bạn có thể dán bản chép lời hoặc chọn tệp .srt/.vtt.",
-                videoTitle = title,
-            )
-        }
+        val finalTitle = resolvedPlayer.optJSONObject("videoDetails")
+            ?.optString("title")
+            ?.takeIf { it.isNotBlank() }
+            ?: "Video YouTube ($videoId)"
 
-        val orderedTracks = orderTracksByPriority(tracks, preferredSourceLang)
-        var selectedTrack: SubtitleTrackInfo? = null
-        var cues: List<SubtitleCue> = emptyList()
-
-        for (track in orderedTracks) {
-            currentCoroutineContext().ensureActive()
-            val captionBaseUrl = track.url ?: continue
-            onStatus("Đang tải bản chép lời / phụ đề (${track.displayName})...")
-            val parsed = downloadAndParseTrack(captionBaseUrl)
-            if (parsed.isNotEmpty()) {
-                selectedTrack = track
-                cues = parsed
-                break
-            }
-        }
-
-        if (cues.isEmpty() || selectedTrack == null) {
-            val fallbackName = orderedTracks.firstOrNull()?.displayName ?: "mặc định"
-            throw VietDubException.NoSubtitlesAvailable(
-                message = "Đã thấy rãnh phụ đề ($fallbackName) nhưng nội dung trống. Bạn có thể thử dán bản chép lời hoặc chọn tệp .srt/.vtt.",
-                videoTitle = title,
-            )
-        }
-
-        val metadata = VideoMetadata(
-            sourceUrl = "https://www.youtube.com/watch?v=$videoId",
-            videoId = videoId,
-            title = title,
-            author = author,
-            durationSeconds = durationSec,
-            thumbnailUrl = thumbUrl,
-            platform = "YouTube",
-            availableTracks = orderedTracks,
-            selectedTrackLanguage = selectedTrack.languageCode,
-            isAutoGenerated = selectedTrack.isAutoGenerated,
+        throw VietDubException.NoSubtitlesAvailable(
+            message = "Video \"$finalTitle\" không có phụ đề sẵn trên YouTube. Tính năng tự nhận dạng giọng nói offline sẽ có ở Giai đoạn 4 — hiện tại bạn có thể dán bản chép lời hoặc chọn tệp .srt/.vtt.",
+            videoTitle = finalTitle,
         )
+    }
 
-        ExtractedSubtitles(
-            metadata = metadata,
-            cues = cues,
-            extractorUsed = displayName,
-        )
+    private fun getOrFetchVisitorData(videoId: String): String? {
+        val now = System.currentTimeMillis()
+        val cached = cachedVisitorData
+        if (!cached.isNullOrBlank() && now - cachedVisitorTimestampMs < VISITOR_CACHE_TTL_MS) {
+            return cached
+        }
+        val fetched = runCatching { fetchVisitorData(videoId) }.getOrNull()
+        if (!fetched.isNullOrBlank()) {
+            cachedVisitorData = fetched
+            cachedVisitorTimestampMs = now
+        }
+        return fetched
     }
 
     private fun fetchVisitorData(videoId: String): String? {
@@ -755,6 +792,7 @@ class YouTubeInnerTubeExtractor(
         val normalizedPref = preferredSourceLang?.lowercase()?.takeIf { it.isNotBlank() && it != "auto" }
         val prefBase = normalizedPref?.substringBefore("-")
 
+        // Ưu tiên phụ đề thủ công (có dấu câu chuẩn, ngắt câu rõ) trước phụ đề tự động ASR
         return tracks
             .distinctBy { "${it.languageCode}_${it.isAutoGenerated}_${it.url}" }
             .sortedWith(
@@ -764,7 +802,7 @@ class YouTubeInnerTubeExtractor(
                             matchesLang(track.languageCode, normalizedPref, prefBase)
                         ) 0 else 1
                     },
-                    { track -> if (track.isAutoGenerated) 0 else 1 },
+                    { track -> if (!track.isAutoGenerated) 0 else 1 },
                     { track -> if (track.languageCode.startsWith("en", ignoreCase = true)) 0 else 1 },
                 )
             )
@@ -829,6 +867,7 @@ class YouTubeInnerTubeExtractor(
 
     companion object {
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
+        private const val VISITOR_CACHE_TTL_MS = 30L * 60L * 1000L
         private const val WEB_CLIENT_VERSION = "2.20250214.01.00"
         private const val WEB_USER_AGENT =
             "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"

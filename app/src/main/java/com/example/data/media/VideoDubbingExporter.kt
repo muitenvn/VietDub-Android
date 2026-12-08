@@ -7,16 +7,14 @@ import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
 import android.provider.OpenableColumns
+import com.example.data.subtitle.YoutubeDlInitializer
 import com.example.domain.model.VietDubException
 import com.yausername.youtubedl_android.YoutubeDL
-import com.yausername.youtubedl_android.YoutubeDLException
 import com.yausername.youtubedl_android.YoutubeDLRequest
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileInputStream
@@ -29,9 +27,6 @@ import java.util.concurrent.atomic.AtomicReference
 class VideoDubbingExporter(
     private val appContext: Context,
 ) {
-    private val initMutex = Mutex()
-    @Volatile
-    private var ytDlReady = false
     private val activeProcessId = AtomicReference<String?>(null)
 
     fun cancelActive() {
@@ -71,7 +66,14 @@ class VideoDubbingExporter(
         val dest = File(targetDir, "local_source.mp4")
         appContext.contentResolver.openInputStream(uri)?.use { input ->
             FileOutputStream(dest).use { output ->
-                input.copyTo(output, bufferSize = 65536)
+                val buf = ByteArray(COPY_BUFFER_BYTES)
+                while (true) {
+                    currentCoroutineContext().ensureActive()
+                    val read = input.read(buf)
+                    if (read <= 0) break
+                    output.write(buf, 0, read)
+                }
+                output.flush()
             }
         } ?: throw VietDubException.FileImportError("Không mở được tệp video đã chọn từ thiết bị.")
         if (!dest.exists() || dest.length() == 0L) {
@@ -85,7 +87,7 @@ class VideoDubbingExporter(
         targetDir: File,
         onProgress: (Float, String) -> Unit,
     ): File = withContext(Dispatchers.IO) {
-        ensureYtDlInitialized(onProgress)
+        YoutubeDlInitializer.ensureInitialized(appContext) { msg -> onProgress(0.02f, msg) }
         currentCoroutineContext().ensureActive()
 
         targetDir.mkdirs()
@@ -119,7 +121,9 @@ class VideoDubbingExporter(
             val request = YoutubeDLRequest(url).apply {
                 addOption("--no-playlist")
                 addOption("--no-warnings")
-                addOption("--socket-timeout", "25")
+                addOption("--socket-timeout", "20")
+                addOption("--concurrent-fragments", "4")
+                addOption("--retries", "2")
                 if (useAntiBotClients) {
                     addOption("--extractor-args", "youtube:player_client=android_vr,tv_embedded,ios")
                 }
@@ -158,7 +162,13 @@ class VideoDubbingExporter(
         runCatching {
             appContext.contentResolver.openOutputStream(uri)?.use { out ->
                 FileInputStream(sourceMp4).use { input ->
-                    input.copyTo(out, bufferSize = 65536)
+                    val buf = ByteArray(COPY_BUFFER_BYTES)
+                    while (true) {
+                        currentCoroutineContext().ensureActive()
+                        val read = input.read(buf)
+                        if (read <= 0) break
+                        out.write(buf, 0, read)
+                    }
                 }
                 out.flush()
             } ?: throw IOException("Không mở được vị trí lưu tệp MP4 đã chọn.")
@@ -187,7 +197,13 @@ class VideoDubbingExporter(
             try {
                 resolver.openOutputStream(itemUri)?.use { out ->
                     FileInputStream(sourceMp4).use { input ->
-                        input.copyTo(out, bufferSize = 65536)
+                        val buf = ByteArray(COPY_BUFFER_BYTES)
+                        while (true) {
+                            currentCoroutineContext().ensureActive()
+                            val read = input.read(buf)
+                            if (read <= 0) break
+                            out.write(buf, 0, read)
+                        }
                     }
                     out.flush()
                 } ?: throw IOException("Không ghi được dữ liệu vào tệp MP4.")
@@ -204,17 +220,7 @@ class VideoDubbingExporter(
         }
     }
 
-    private suspend fun ensureYtDlInitialized(onProgress: (Float, String) -> Unit) {
-        if (ytDlReady) return
-        initMutex.withLock {
-            if (ytDlReady) return
-            onProgress(0.02f, "Đang khởi tạo yt-dlp trên máy...")
-            try {
-                YoutubeDL.getInstance().init(appContext)
-                ytDlReady = true
-            } catch (e: YoutubeDLException) {
-                throw VietDubException.ExtractorFailed("Không khởi tạo được yt-dlp để tải video nguồn.", e)
-            }
-        }
+    companion object {
+        private const val COPY_BUFFER_BYTES = 131_072
     }
 }

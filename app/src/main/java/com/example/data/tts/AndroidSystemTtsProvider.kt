@@ -39,6 +39,8 @@ class AndroidSystemTtsProvider(
     private var isReady = false
     private var cachedNativeVoices: Map<String, Voice> = emptyMap()
     private var activeCallback: ((Boolean) -> Unit)? = null
+    private var lastAppliedVoiceId: String? = null
+    private var lastAppliedSpeechRate: Float = -1f
 
     init {
         mainHandler.post {
@@ -176,12 +178,13 @@ class AndroidSystemTtsProvider(
         }
         activeCallback = onSpeakingStateChanged
 
+        val cleanSample = TtsTextSanitizer.sanitizeForSpeech(sampleText).ifBlank { sampleText.trim() }
         mainHandler.post {
             runCatching {
                 engine.stop()
                 applyVoice(engine, voice, 1.0f)
                 val utteranceId = "preview_${UUID.randomUUID()}"
-                val speakResult = engine.speak(sampleText, TextToSpeech.QUEUE_FLUSH, null, utteranceId)
+                val speakResult = engine.speak(cleanSample, TextToSpeech.QUEUE_FLUSH, null, utteranceId)
                 if (speakResult != TextToSpeech.SUCCESS) {
                     onSpeakingStateChanged(false)
                 }
@@ -212,9 +215,10 @@ class AndroidSystemTtsProvider(
             )
         }
 
-        val cleanText = text.trim()
+        val cleanText = TtsTextSanitizer.sanitizeForSpeech(text)
         if (cleanText.isEmpty()) {
-            throw VietDubException.ExtractorFailed("Nội dung câu cần đọc bị trống.")
+            // Câu chỉ gồm chú thích [Âm nhạc], dấu gạch trang trí hoặc không có chữ/số -> bỏ qua nhẹ nhàng
+            return@withLock ""
         }
 
         val outFile = File(outputFilePath)
@@ -246,22 +250,28 @@ class AndroidSystemTtsProvider(
         pendingSyntheses.remove(utteranceId)
 
         if (!succeeded || !outFile.exists() || outFile.length() <= 44L) {
-            throw VietDubException.ExtractorFailed(
-                "Tạo âm thanh TTS thất bại hoặc quá thời gian cho câu: \"${cleanText.take(40)}\"."
-            )
+            // Tránh làm hỏng cả video nếu 1 câu ngắn kỳ lạ bị engine TTS trả tệp rỗng
+            runCatching { outFile.delete() }
+            return@withLock ""
         }
 
         outFile.absolutePath
     }
 
     private fun applyVoice(engine: TextToSpeech, voice: VoiceOption, speechRate: Float) {
-        val native = cachedNativeVoices[voice.id]
-        if (native != null) {
-            engine.voice = native
-        } else {
-            engine.language = Locale("vi", "VN")
+        if (lastAppliedVoiceId != voice.id) {
+            val native = cachedNativeVoices[voice.id]
+            if (native != null) {
+                engine.voice = native
+            } else {
+                engine.language = Locale("vi", "VN")
+            }
+            lastAppliedVoiceId = voice.id
         }
-        engine.setSpeechRate(speechRate)
+        if (kotlin.math.abs(lastAppliedSpeechRate - speechRate) > 0.005f) {
+            engine.setSpeechRate(speechRate)
+            lastAppliedSpeechRate = speechRate
+        }
     }
 
     override fun release() {
@@ -275,6 +285,8 @@ class AndroidSystemTtsProvider(
             tts = null
             isReady = false
             activeCallback = null
+            lastAppliedVoiceId = null
+            lastAppliedSpeechRate = -1f
         }
     }
 
