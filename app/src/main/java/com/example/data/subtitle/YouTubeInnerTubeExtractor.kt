@@ -23,6 +23,9 @@ import java.io.IOException
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.max
 
+/**
+ * Trích xuất phụ đề và bản chép lời YouTube trực tiếp qua InnerTube (đa client + Watch HTML + Transcript API).
+ */
 class YouTubeInnerTubeExtractor(
     private val httpClient: OkHttpClient,
 ) : SubtitleExtractor {
