@@ -45,12 +45,15 @@ class YouTubeInnerTubeExtractor(
         val videoId = extractVideoId(url)
             ?: throw VietDubException.InvalidUrl("Liên kết không phải video YouTube hợp lệ.")
 
+        onStatus("Đang khởi tạo phiên kết nối YouTube an toàn...")
+        currentCoroutineContext().ensureActive()
+        val visitorData = runCatching { fetchVisitorData(videoId) }.getOrNull()
+
         // Bước 1: Ưu tiên lấy Bản chép lời (Transcript) trực tiếp qua YouTube Transcript API
-        // Thực hiện trước cả player để tránh bị chặn sớm khi YouTube báo "Sign in to confirm you're not a bot"
         onStatus("Đang ưu tiên lấy bản chép lời trực tiếp từ YouTube...")
         currentCoroutineContext().ensureActive()
         val transcriptResult = runCatching {
-            fetchTranscriptViaApi(videoId, preferredSourceLang)
+            fetchTranscriptViaApi(videoId, preferredSourceLang, visitorData)
         }.getOrElse { err ->
             if (err is VietDubException.RateLimited) throw err
             null
@@ -62,6 +65,30 @@ class YouTubeInnerTubeExtractor(
 
         val profiles = listOf(
             InnerTubeProfile(
+                name = "ANDROID_VR",
+                version = "1.60.19",
+                userAgent = "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
+                extraClientFields = mapOf(
+                    "deviceMake" to "Oculus",
+                    "deviceModel" to "Quest 3",
+                    "osName" to "Android",
+                    "osVersion" to "12L",
+                    "androidSdkVersion" to 32,
+                    "hl" to "en",
+                    "gl" to "US",
+                ),
+            ),
+            InnerTubeProfile(
+                name = "TVHTML5_SIMPLY_EMBEDDED_PLAYER",
+                version = "2.0",
+                userAgent = "Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version",
+                extraClientFields = mapOf(
+                    "hl" to "en",
+                    "gl" to "US",
+                ),
+                embedUrl = "https://www.youtube.com/watch?v=$videoId",
+            ),
+            InnerTubeProfile(
                 name = "ANDROID",
                 version = "20.10.38",
                 userAgent = "com.google.android.youtube/20.10.38 (Linux; U; Android 14; en_US)",
@@ -69,7 +96,7 @@ class YouTubeInnerTubeExtractor(
                     "androidSdkVersion" to 34,
                     "hl" to "en",
                     "gl" to "US",
-                )
+                ),
             ),
             InnerTubeProfile(
                 name = "IOS",
@@ -80,7 +107,7 @@ class YouTubeInnerTubeExtractor(
                     "deviceModel" to "iPhone16,2",
                     "hl" to "en",
                     "gl" to "US",
-                )
+                ),
             ),
             InnerTubeProfile(
                 name = "WEB",
@@ -89,13 +116,13 @@ class YouTubeInnerTubeExtractor(
                 extraClientFields = mapOf(
                     "hl" to "en",
                     "gl" to "US",
-                )
+                ),
             ),
         )
 
         for (profile in profiles) {
             currentCoroutineContext().ensureActive()
-            val candidate = fetchInnerTubePlayer(videoId, profile)
+            val candidate = fetchInnerTubePlayer(videoId, profile, visitorData)
             if (candidate != null) {
                 val playability = candidate.optJSONObject("playabilityStatus")
                 val status = playability?.optString("status").orEmpty()
@@ -242,6 +269,33 @@ class YouTubeInnerTubeExtractor(
         )
     }
 
+    private fun fetchVisitorData(videoId: String): String? {
+        val payload = JSONObject().apply {
+            put("context", JSONObject().put("client", buildWebClientJson(null)))
+        }
+        val req = Request.Builder()
+            .url("https://www.youtube.com/youtubei/v1/visitor_id?prettyPrint=false")
+            .header("User-Agent", WEB_USER_AGENT)
+            .header("Content-Type", "application/json")
+            .header("Origin", "https://www.youtube.com")
+            .header("Referer", "https://www.youtube.com/watch?v=$videoId")
+            .post(payload.toString().toRequestBody(JSON_MEDIA_TYPE))
+            .build()
+
+        val json = runCatching { executeJsonRequest(req) }.getOrNull()
+        val fromApi = json?.optJSONObject("responseContext")
+            ?.optString("visitorData")
+            ?.takeIf { it.isNotBlank() }
+        if (fromApi != null) return fromApi
+
+        val html = executeTextGet("https://www.youtube.com/embed/$videoId") ?: return null
+        return Regex(""""visitorData"\s*:\s*"([^"]+)"""")
+            .find(html)
+            ?.groupValues
+            ?.getOrNull(1)
+            ?.takeIf { it.isNotBlank() }
+    }
+
     private fun fetchOEmbedMetadata(videoId: String): JSONObject? {
         val text = executeTextGet("https://www.youtube.com/oembed?url=https://www.youtube.com/watch?v=$videoId&format=json")
             ?: return null
@@ -251,14 +305,15 @@ class YouTubeInnerTubeExtractor(
     private fun fetchTranscriptViaApi(
         videoId: String,
         preferredSourceLang: String?,
+        visitorData: String?,
     ): TranscriptApiResult? {
-        val nextParams = fetchTranscriptParamsFromNext(videoId)
+        val nextParams = fetchTranscriptParamsFromNext(videoId, visitorData)
         val fallbackParams = encodeTranscriptParamsFallback(videoId)
         val candidateParams = listOfNotNull(nextParams, fallbackParams).distinct()
 
         for (params in candidateParams) {
-            val initialJson = fetchGetTranscript(videoId, params) ?: continue
-            val chosenJson = maybeSwitchTranscriptLanguage(videoId, initialJson, preferredSourceLang)
+            val initialJson = fetchGetTranscript(videoId, params, visitorData) ?: continue
+            val chosenJson = maybeSwitchTranscriptLanguage(videoId, initialJson, preferredSourceLang, visitorData)
                 ?: initialJson
             val cues = parseGetTranscriptCues(chosenJson)
             if (cues.isNotEmpty()) {
@@ -276,10 +331,10 @@ class YouTubeInnerTubeExtractor(
         return null
     }
 
-    private fun fetchTranscriptParamsFromNext(videoId: String): String? {
+    private fun fetchTranscriptParamsFromNext(videoId: String, visitorData: String?): String? {
         val payload = JSONObject().apply {
             put("videoId", videoId)
-            put("context", JSONObject().put("client", buildWebClientJson()))
+            put("context", JSONObject().put("client", buildWebClientJson(visitorData)))
         }
         val request = Request.Builder()
             .url("https://www.youtube.com/youtubei/v1/next?prettyPrint=false")
@@ -288,6 +343,7 @@ class YouTubeInnerTubeExtractor(
             .header("Content-Type", "application/json")
             .header("Origin", "https://www.youtube.com")
             .header("Referer", "https://www.youtube.com/watch?v=$videoId")
+            .apply { if (!visitorData.isNullOrBlank()) header("X-Goog-Visitor-Id", visitorData) }
             .post(payload.toString().toRequestBody(JSON_MEDIA_TYPE))
             .build()
 
@@ -295,10 +351,10 @@ class YouTubeInnerTubeExtractor(
         return findGetTranscriptParams(json)
     }
 
-    private fun fetchGetTranscript(videoId: String, params: String): JSONObject? {
+    private fun fetchGetTranscript(videoId: String, params: String, visitorData: String?): JSONObject? {
         val payload = JSONObject().apply {
             put("params", params)
-            put("context", JSONObject().put("client", buildWebClientJson()))
+            put("context", JSONObject().put("client", buildWebClientJson(visitorData)))
         }
         val request = Request.Builder()
             .url("https://www.youtube.com/youtubei/v1/get_transcript?prettyPrint=false")
@@ -307,6 +363,7 @@ class YouTubeInnerTubeExtractor(
             .header("Content-Type", "application/json")
             .header("Origin", "https://www.youtube.com")
             .header("Referer", "https://www.youtube.com/watch?v=$videoId")
+            .apply { if (!visitorData.isNullOrBlank()) header("X-Goog-Visitor-Id", visitorData) }
             .post(payload.toString().toRequestBody(JSON_MEDIA_TYPE))
             .build()
 
@@ -317,6 +374,7 @@ class YouTubeInnerTubeExtractor(
         videoId: String,
         transcriptJson: JSONObject,
         preferredSourceLang: String?,
+        visitorData: String?,
     ): JSONObject? {
         val pref = preferredSourceLang?.trim()?.lowercase()?.takeIf { it.isNotBlank() && it != "auto" }
             ?: return null
@@ -338,7 +396,7 @@ class YouTubeInnerTubeExtractor(
             ?.takeIf { it.isNotBlank() }
             ?: return null
 
-        return fetchGetTranscript(videoId, continuation)
+        return fetchGetTranscript(videoId, continuation, visitorData)
     }
 
     private fun parseGetTranscriptCues(transcriptJson: JSONObject): List<SubtitleCue> {
@@ -486,24 +544,34 @@ class YouTubeInnerTubeExtractor(
         )
     }
 
-    private fun buildWebClientJson(): JSONObject {
+    private fun buildWebClientJson(visitorData: String?): JSONObject {
         return JSONObject().apply {
             put("clientName", "WEB")
             put("clientVersion", WEB_CLIENT_VERSION)
             put("hl", "en")
             put("gl", "US")
+            if (!visitorData.isNullOrBlank()) put("visitorData", visitorData)
         }
     }
 
-    private fun fetchInnerTubePlayer(videoId: String, profile: InnerTubeProfile): JSONObject? {
+    private fun fetchInnerTubePlayer(
+        videoId: String,
+        profile: InnerTubeProfile,
+        visitorData: String?,
+    ): JSONObject? {
         val clientJson = JSONObject().apply {
             put("clientName", profile.name)
             put("clientVersion", profile.version)
             profile.extraClientFields.forEach { (k, v) -> put(k, v) }
+            if (!visitorData.isNullOrBlank()) put("visitorData", visitorData)
+        }
+        val contextJson = JSONObject().put("client", clientJson)
+        if (!profile.embedUrl.isNullOrBlank()) {
+            contextJson.put("thirdParty", JSONObject().put("embedUrl", profile.embedUrl))
         }
         val payload = JSONObject().apply {
             put("videoId", videoId)
-            put("context", JSONObject().put("client", clientJson))
+            put("context", contextJson)
             put("contentCheckOk", true)
             put("racyCheckOk", true)
         }
@@ -513,6 +581,7 @@ class YouTubeInnerTubeExtractor(
             .header("User-Agent", profile.userAgent)
             .header("Accept-Language", "en-US,en;q=0.9,vi;q=0.8")
             .header("Content-Type", "application/json")
+            .apply { if (!visitorData.isNullOrBlank()) header("X-Goog-Visitor-Id", visitorData) }
             .post(payload.toString().toRequestBody(JSON_MEDIA_TYPE))
             .build()
 
@@ -551,7 +620,6 @@ class YouTubeInnerTubeExtractor(
     private fun downloadAndParseTrack(baseUrl: String): List<SubtitleCue> {
         val normalizedBase = baseUrl.replace("\\u0026", "&")
 
-        // Thử lần lượt json3 -> vtt -> XML gốc để tránh lỗi rỗng khi gặp PoToken
         val json3Url = replaceOrAppendFmt(normalizedBase, "json3")
         val json3Body = executeTextGet(json3Url)
         if (!json3Body.isNullOrBlank()) {
@@ -687,7 +755,6 @@ class YouTubeInnerTubeExtractor(
         val normalizedPref = preferredSourceLang?.lowercase()?.takeIf { it.isNotBlank() && it != "auto" }
         val prefBase = normalizedPref?.substringBefore("-")
 
-        // Ưu tiên rãnh bản chép lời (isAutoGenerated = true / ASR) trước phụ đề thủ công
         return tracks
             .distinctBy { "${it.languageCode}_${it.isAutoGenerated}_${it.url}" }
             .sortedWith(
@@ -751,6 +818,7 @@ class YouTubeInnerTubeExtractor(
         val version: String,
         val userAgent: String,
         val extraClientFields: Map<String, Any>,
+        val embedUrl: String? = null,
     )
 
     private data class TranscriptApiResult(

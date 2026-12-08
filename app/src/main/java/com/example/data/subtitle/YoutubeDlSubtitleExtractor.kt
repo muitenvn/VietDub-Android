@@ -179,6 +179,19 @@ class YoutubeDlSubtitleExtractor(
     }
 
     private fun fetchInfoJson(url: String): JSONObject {
+        val isYouTube = YouTubeInnerTubeExtractor.extractVideoId(url) != null
+        if (isYouTube) {
+            val antiBotResult = runCatching {
+                executeInfoJsonRequest(url, useAntiBotClients = true)
+            }
+            antiBotResult.getOrNull()?.let { return it }
+            val err = antiBotResult.exceptionOrNull()
+            if (err is CancellationException) throw err
+        }
+        return executeInfoJsonRequest(url, useAntiBotClients = false)
+    }
+
+    private fun executeInfoJsonRequest(url: String, useAntiBotClients: Boolean): JSONObject {
         val processId = "vd_info_${UUID.randomUUID()}"
         activeProcessId.set(processId)
         val request = YoutubeDLRequest(url).apply {
@@ -187,6 +200,9 @@ class YoutubeDlSubtitleExtractor(
             addOption("--no-playlist")
             addOption("--no-warnings")
             addOption("--socket-timeout", "20")
+            if (useAntiBotClients) {
+                addOption("--extractor-args", YT_ANTIBOT_EXTRACTOR_ARGS)
+            }
         }
 
         return try {
@@ -265,11 +281,13 @@ class YoutubeDlSubtitleExtractor(
         val tempDir = File(appContext.cacheDir, "ytdlp_subs/${UUID.randomUUID()}").apply { mkdirs() }
         val processId = "vd_sub_${UUID.randomUUID()}"
         activeProcessId.set(processId)
+        val isYouTube = YouTubeInnerTubeExtractor.extractVideoId(url) != null
         return try {
             onStatus("Đang trích xuất tệp phụ đề ($langCode) qua yt-dlp...")
             val request = YoutubeDLRequest(url).apply {
                 addOption("--skip-download")
                 addOption("--no-playlist")
+                if (isYouTube) addOption("--extractor-args", YT_ANTIBOT_EXTRACTOR_ARGS)
                 if (isAuto) addOption("--write-auto-subs") else addOption("--write-subs")
                 addOption("--sub-langs", langCode)
                 addOption("--sub-format", "srt/vtt/json3/best")
@@ -378,5 +396,6 @@ class YoutubeDlSubtitleExtractor(
 
     companion object {
         private const val MAX_FALLBACK_TRACKS = 4
+        private const val YT_ANTIBOT_EXTRACTOR_ARGS = "youtube:player_client=android_vr,tv_embedded,ios"
     }
 }
