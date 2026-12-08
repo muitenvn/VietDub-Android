@@ -45,8 +45,18 @@ class YouTubeInnerTubeExtractor(
         val videoId = extractVideoId(url)
             ?: throw VietDubException.InvalidUrl("Liên kết không phải video YouTube hợp lệ.")
 
-        onStatus("Đang kết nối trực tiếp YouTube bằng mạng điện thoại...")
+        // Bước 1: Ưu tiên lấy Bản chép lời (Transcript) trực tiếp qua YouTube Transcript API
+        // Thực hiện trước cả player để tránh bị chặn sớm khi YouTube báo "Sign in to confirm you're not a bot"
+        onStatus("Đang ưu tiên lấy bản chép lời trực tiếp từ YouTube...")
+        currentCoroutineContext().ensureActive()
+        val transcriptResult = runCatching {
+            fetchTranscriptViaApi(videoId, preferredSourceLang)
+        }.getOrElse { err ->
+            if (err is VietDubException.RateLimited) throw err
+            null
+        }
 
+        onStatus("Đang lấy thông tin video từ YouTube...")
         var playerJson: JSONObject? = null
         var lastPlayabilityError: String? = null
 
@@ -74,8 +84,8 @@ class YouTubeInnerTubeExtractor(
             ),
             InnerTubeProfile(
                 name = "WEB",
-                version = "2.20250214.01.00",
-                userAgent = "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36",
+                version = WEB_CLIENT_VERSION,
+                userAgent = WEB_USER_AGENT,
                 extraClientFields = mapOf(
                     "hl" to "en",
                     "gl" to "US",
@@ -104,47 +114,34 @@ class YouTubeInnerTubeExtractor(
         // Dự phòng đọc trang watch HTML nếu InnerTube chưa trả captionTracks
         if (playerJson == null || !hasCaptionTracks(playerJson)) {
             currentCoroutineContext().ensureActive()
-            onStatus("Đang kiểm tra thêm dữ liệu phụ đề từ trang YouTube...")
+            if (transcriptResult == null) {
+                onStatus("Đang kiểm tra thêm dữ liệu phụ đề từ trang YouTube...")
+            }
             val webFallback = fetchFromWatchHtml(videoId)
             if (webFallback != null && (playerJson == null || hasCaptionTracks(webFallback))) {
                 playerJson = webFallback
             }
         }
 
-        val resolvedPlayer = playerJson ?: throw VietDubException.ExtractorFailed(
-            lastPlayabilityError?.let { "YouTube từ chối phát video này: $it" }
-                ?: "Không đọc được thông tin video từ YouTube. Hãy kiểm tra lại liên kết hoặc thử chế độ dự phòng."
-        )
-
-        val playabilityStatus = resolvedPlayer.optJSONObject("playabilityStatus")?.optString("status").orEmpty()
-        if (playabilityStatus.equals("ERROR", ignoreCase = true) ||
-            playabilityStatus.equals("UNPLAYABLE", ignoreCase = true)
-        ) {
-            val reason = resolvedPlayer.optJSONObject("playabilityStatus")?.optString("reason").orEmpty()
-            throw VietDubException.ExtractorFailed(
-                if (reason.isNotBlank()) "Video không khả dụng trên YouTube: $reason"
-                else "Video này ở chế độ riêng tư hoặc đã bị gỡ trên YouTube."
-            )
-        }
-
-        val videoDetails = resolvedPlayer.optJSONObject("videoDetails")
-        val title = videoDetails?.optString("title")?.takeIf { it.isNotBlank() } ?: "Video YouTube ($videoId)"
-        val author = videoDetails?.optString("author")?.takeIf { it.isNotBlank() }
-        val durationSec = videoDetails?.optString("lengthSeconds")?.toLongOrNull()
-        val thumbUrl = extractBestThumbnail(videoDetails) ?: "https://i.ytimg.com/vi/$videoId/hqdefault.jpg"
-
-        val tracks = parseCaptionTracks(resolvedPlayer)
-
-        // Bước 1: Ưu tiên lấy Bản chép lời (Transcript) trực tiếp qua YouTube Transcript API
-        onStatus("Đang ưu tiên lấy bản chép lời trực tiếp từ YouTube...")
-        currentCoroutineContext().ensureActive()
-        val transcriptResult = runCatching {
-            fetchTranscriptViaApi(videoId, preferredSourceLang)
-        }.getOrElse { err ->
-            if (err is VietDubException.RateLimited) throw err
+        val videoDetails = playerJson?.optJSONObject("videoDetails")
+        val oembed = if (videoDetails == null && transcriptResult != null) {
+            runCatching { fetchOEmbedMetadata(videoId) }.getOrNull()
+        } else {
             null
         }
 
+        val title = videoDetails?.optString("title")?.takeIf { it.isNotBlank() }
+            ?: oembed?.optString("title")?.takeIf { it.isNotBlank() }
+            ?: "Video YouTube ($videoId)"
+        val author = videoDetails?.optString("author")?.takeIf { it.isNotBlank() }
+            ?: oembed?.optString("author_name")?.takeIf { it.isNotBlank() }
+        val durationSec = videoDetails?.optString("lengthSeconds")?.toLongOrNull()
+        val thumbUrl = extractBestThumbnail(videoDetails)
+            ?: oembed?.optString("thumbnail_url")?.takeIf { it.isNotBlank() }
+            ?: "https://i.ytimg.com/vi/$videoId/hqdefault.jpg"
+        val tracks = playerJson?.let { parseCaptionTracks(it) }.orEmpty()
+
+        // Nếu đã lấy được bản chép lời từ Transcript API -> trả về ngay kể cả khi player bị bot-check
         if (transcriptResult != null && transcriptResult.cues.isNotEmpty()) {
             val available = if (tracks.isNotEmpty()) {
                 orderTracksByPriority(tracks, preferredSourceLang)
@@ -174,6 +171,22 @@ class YouTubeInnerTubeExtractor(
                 metadata = metadata,
                 cues = transcriptResult.cues,
                 extractorUsed = "$displayName (Transcript API)",
+            )
+        }
+
+        val resolvedPlayer = playerJson ?: throw VietDubException.ExtractorFailed(
+            lastPlayabilityError?.let { "YouTube từ chối phát video này: $it" }
+                ?: "Không đọc được thông tin video từ YouTube. Hãy kiểm tra lại liên kết hoặc thử chế độ dự phòng."
+        )
+
+        val playabilityStatus = resolvedPlayer.optJSONObject("playabilityStatus")?.optString("status").orEmpty()
+        if (playabilityStatus.equals("ERROR", ignoreCase = true) ||
+            playabilityStatus.equals("UNPLAYABLE", ignoreCase = true)
+        ) {
+            val reason = resolvedPlayer.optJSONObject("playabilityStatus")?.optString("reason").orEmpty()
+            throw VietDubException.ExtractorFailed(
+                if (reason.isNotBlank()) "Video không khả dụng trên YouTube: $reason"
+                else "Video này ở chế độ riêng tư hoặc đã bị gỡ trên YouTube."
             )
         }
 
@@ -227,6 +240,12 @@ class YouTubeInnerTubeExtractor(
             cues = cues,
             extractorUsed = displayName,
         )
+    }
+
+    private fun fetchOEmbedMetadata(videoId: String): JSONObject? {
+        val text = executeTextGet("https://www.youtube.com/oembed?url=https://www.youtube.com/watch?v=$videoId&format=json")
+            ?: return null
+        return runCatching { JSONObject(text) }.getOrNull()
     }
 
     private fun fetchTranscriptViaApi(
