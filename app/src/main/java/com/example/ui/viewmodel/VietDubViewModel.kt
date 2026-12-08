@@ -7,6 +7,7 @@ import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.example.data.media.AndroidNativeMediaMuxer
 import com.example.data.media.VideoDubbingExporter
+import com.example.data.storage.ExternalDictionaryRepository
 import com.example.data.storage.SettingsRepository
 import com.example.data.storage.SrtFileExporter
 import com.example.data.subtitle.CompositeSubtitleExtractor
@@ -14,6 +15,8 @@ import com.example.data.subtitle.SrtVttParser
 import com.example.data.subtitle.YouTubeInnerTubeExtractor
 import com.example.data.subtitle.YoutubeDlSubtitleExtractor
 import com.example.data.translation.FreeGoogleTranslationProvider
+import com.example.data.translation.MultiEngineTranslationProvider
+import com.example.data.translation.TranslationRuntimeConfig
 import com.example.data.tts.AndroidSystemTtsProvider
 import com.example.data.tts.CompositeTtsProvider
 import com.example.data.tts.GoogleTranslateTtsProvider
@@ -25,6 +28,7 @@ import com.example.domain.model.InputSourceTab
 import com.example.domain.model.ResultDisplayMode
 import com.example.domain.model.SrtExportMode
 import com.example.domain.model.SubtitleCue
+import com.example.domain.model.TranslationMode
 import com.example.domain.model.VideoMetadata
 import com.example.domain.model.VietDubException
 import com.example.domain.model.VoiceOption
@@ -67,6 +71,7 @@ class VietDubViewModel(
     private val ttsProvider: TtsProvider,
     private val mediaMuxer: MediaMuxer,
     private val settingsRepository: SettingsRepository,
+    private val externalDictionaryRepository: ExternalDictionaryRepository,
     private val srtFileExporter: SrtFileExporter,
     private val videoDubbingExporter: VideoDubbingExporter,
     private val cacheRootDir: File,
@@ -84,6 +89,7 @@ class VietDubViewModel(
 
     init {
         observeSettings()
+        observeExternalDictionary()
         loadAvailableVoices()
     }
 
@@ -96,6 +102,15 @@ class VietDubViewModel(
                         result = state.result.copy(exportMode = saved.defaultExportMode),
                     )
                 }
+            }
+        }
+    }
+
+    private fun observeExternalDictionary() {
+        viewModelScope.launch {
+            externalDictionaryRepository.loadSavedDictionary()
+            externalDictionaryRepository.stats.collect { stats ->
+                _uiState.update { it.copy(dictionaryStats = stats) }
             }
         }
     }
@@ -215,6 +230,94 @@ class VietDubViewModel(
 
     fun setPreferYoutubeDlForYouTube(prefer: Boolean) {
         viewModelScope.launch { settingsRepository.setPreferYoutubeDlForYouTube(prefer) }
+    }
+
+    fun setTranslationMode(mode: TranslationMode) {
+        viewModelScope.launch { settingsRepository.setTranslationMode(mode) }
+    }
+
+    fun setTranslationEngineEnabled(engineId: String, enabled: Boolean) {
+        val current = _uiState.value.settings.enabledTranslationEngines
+        if (!enabled && current.size <= 1 && engineId in current) {
+            _uiState.update {
+                it.copy(snackbarMessage = "Cần giữ ít nhất 1 API hoạt động. Muốn dịch không cần API hãy chọn chế độ Từ điển ngoài.")
+            }
+            return
+        }
+        viewModelScope.launch { settingsRepository.setTranslationEngineEnabled(engineId, enabled) }
+    }
+
+    fun setUseDictionaryBeforeApi(enabled: Boolean) {
+        viewModelScope.launch { settingsRepository.setUseDictionaryBeforeApi(enabled) }
+    }
+
+    fun setCustomLibreTranslateUrl(url: String) {
+        viewModelScope.launch {
+            settingsRepository.setCustomLibreTranslateUrl(url)
+            val trimmed = url.trim()
+            _uiState.update {
+                it.copy(
+                    snackbarMessage = if (trimmed.isEmpty()) {
+                        "Đã xóa URL máy chủ LibreTranslate tùy chọn."
+                    } else {
+                        "Đã lưu máy chủ LibreTranslate tùy chọn."
+                    }
+                )
+            }
+        }
+    }
+
+    fun importExternalDictionaryFile(uri: Uri, append: Boolean = false) {
+        viewModelScope.launch {
+            try {
+                val stats = externalDictionaryRepository.importFromUri(uri, append = append)
+                _uiState.update {
+                    it.copy(
+                        snackbarMessage = if (append) {
+                            "Đã gộp thêm từ điển! Tổng hiện có ${stats.entryCount} mục."
+                        } else {
+                            "Đã nạp từ điển ${stats.sourceName ?: ""} (${stats.entryCount} mục)."
+                        }
+                    )
+                }
+            } catch (e: VietDubException) {
+                _uiState.update { it.copy(snackbarMessage = e.userMessage) }
+            } catch (e: Exception) {
+                _uiState.update {
+                    it.copy(snackbarMessage = "Lỗi nạp từ điển: ${e.message ?: "Không đọc được tệp."}")
+                }
+            }
+        }
+    }
+
+    fun importExternalDictionaryText(rawText: String, append: Boolean = true) {
+        viewModelScope.launch {
+            try {
+                val stats = externalDictionaryRepository.importFromRawText(
+                    rawText = rawText,
+                    sourceLabel = "Danh sách dán tay",
+                    append = append,
+                )
+                _uiState.update {
+                    it.copy(
+                        snackbarMessage = "Đã lưu từ điển ngoài (tổng ${stats.entryCount} mục)."
+                    )
+                }
+            } catch (e: VietDubException) {
+                _uiState.update { it.copy(snackbarMessage = e.userMessage) }
+            } catch (e: Exception) {
+                _uiState.update {
+                    it.copy(snackbarMessage = "Lỗi nạp từ điển: ${e.message ?: "Định dạng không hợp lệ."}")
+                }
+            }
+        }
+    }
+
+    fun clearExternalDictionary() {
+        viewModelScope.launch {
+            externalDictionaryRepository.clearDictionary()
+            _uiState.update { it.copy(snackbarMessage = "Đã xóa toàn bộ từ điển ngoài đã lưu.") }
+        }
     }
 
     fun toggleVoicePreview() {
@@ -429,7 +532,7 @@ class VietDubViewModel(
     fun cancelActiveJob() {
         if (!_uiState.value.processing.isRunning) return
         subtitleExtractor.cancelActive()
-        (translationProvider as? FreeGoogleTranslationProvider)?.cancelActive()
+        cancelTranslationActive()
         activeJob?.cancel()
         activeJob = null
         _uiState.update { state ->
@@ -505,6 +608,15 @@ class VietDubViewModel(
                     settings.sourceLang
                 }
 
+                val startTranslateMsg = when (settings.translationMode) {
+                    TranslationMode.DICTIONARY_ONLY_OFFLINE ->
+                        "Bắt đầu dịch nhanh ${extracted.cues.size} câu bằng từ điển ngoài (0 API)..."
+                    TranslationMode.MULTI_API_FAST ->
+                        "Bắt đầu dịch song song ${extracted.cues.size} câu qua ${settings.enabledTranslationEngines.size} API miễn phí..."
+                    TranslationMode.SINGLE_GOOGLE_FREE ->
+                        "Bắt đầu dịch ${extracted.cues.size} câu bằng Google Dịch miễn phí..."
+                }
+
                 _uiState.update { s ->
                     s.copy(
                         processing = s.processing.copy(
@@ -513,7 +625,7 @@ class VietDubViewModel(
                                 ProcessingStep.EXTRACT_SUBTITLES,
                                 ProcessingStep.NORMALIZE_TIMESTAMPS,
                             ),
-                            statusMessage = "Bắt đầu dịch ${extracted.cues.size} câu bằng Google Dịch miễn phí...",
+                            statusMessage = startTranslateMsg,
                             translatedCount = 0,
                             totalCount = extracted.cues.size,
                         )
@@ -609,6 +721,15 @@ class VietDubViewModel(
                     )
                 }
 
+                val startManualMsg = when (settings.translationMode) {
+                    TranslationMode.DICTIONARY_ONLY_OFFLINE ->
+                        "Đang dịch offline ${parsedCues.size} câu bằng từ điển ngoài (0 API)..."
+                    TranslationMode.MULTI_API_FAST ->
+                        "Đang dịch song song ${parsedCues.size} câu qua ${settings.enabledTranslationEngines.size} API miễn phí..."
+                    TranslationMode.SINGLE_GOOGLE_FREE ->
+                        "Đang dịch ${parsedCues.size} câu bằng Google Dịch miễn phí..."
+                }
+
                 _uiState.update { s ->
                     s.copy(
                         processing = s.processing.copy(
@@ -617,7 +738,7 @@ class VietDubViewModel(
                                 ProcessingStep.EXTRACT_SUBTITLES,
                                 ProcessingStep.NORMALIZE_TIMESTAMPS,
                             ),
-                            statusMessage = "Đang dịch ${parsedCues.size} câu bằng Google Dịch miễn phí...",
+                            statusMessage = startManualMsg,
                             translatedCount = 0,
                             totalCount = parsedCues.size,
                         )
@@ -1321,9 +1442,14 @@ class VietDubViewModel(
     fun getMuxerStatusName(): String = mediaMuxer.displayName
     fun getTranslationProviderName(): String = translationProvider.displayName
 
+    private fun cancelTranslationActive() {
+        (translationProvider as? FreeGoogleTranslationProvider)?.cancelActive()
+        (translationProvider as? MultiEngineTranslationProvider)?.cancelActive()
+    }
+
     private fun cancelPreviousQuietly() {
         subtitleExtractor.cancelActive()
-        (translationProvider as? FreeGoogleTranslationProvider)?.cancelActive()
+        cancelTranslationActive()
         activeJob?.cancel()
         activeJob = null
     }
@@ -1364,7 +1490,9 @@ class VietDubViewModel(
                         .build()
 
                     val settingsRepo = SettingsRepository(context)
+                    val dictRepo = ExternalDictionaryRepository(context)
                     var preferYtDlpCache = false
+                    var translationConfigCache = TranslationRuntimeConfig()
                     val innerTube = YouTubeInnerTubeExtractor(httpClient)
                     val ytDlp = YoutubeDlSubtitleExtractor(context, httpClient)
                     val compositeExtractor = CompositeSubtitleExtractor(
@@ -1373,6 +1501,11 @@ class VietDubViewModel(
                         youtubeDlExtractor = ytDlp,
                         preferYoutubeDlForYouTubeProvider = { preferYtDlpCache },
                     )
+                    val multiTranslator = MultiEngineTranslationProvider(
+                        httpClient = httpClient,
+                        dictionaryRepository = dictRepo,
+                        configProvider = { translationConfigCache },
+                    )
                     val androidTts = AndroidSystemTtsProvider(context)
                     val googleOnlineTts = GoogleTranslateTtsProvider(context, httpClient)
                     val compositeTts = CompositeTtsProvider(androidTts, googleOnlineTts)
@@ -1380,16 +1513,25 @@ class VietDubViewModel(
                     val vm = VietDubViewModel(
                         subtitleExtractor = compositeExtractor,
                         speechToTextProvider = PendingOfflineSttProvider(),
-                        translationProvider = FreeGoogleTranslationProvider(httpClient),
+                        translationProvider = multiTranslator,
                         ttsProvider = compositeTts,
                         mediaMuxer = AndroidNativeMediaMuxer(),
                         settingsRepository = settingsRepo,
+                        externalDictionaryRepository = dictRepo,
                         srtFileExporter = SrtFileExporter(context),
                         videoDubbingExporter = VideoDubbingExporter(context),
                         cacheRootDir = context.cacheDir,
                     )
                     vm.viewModelScope.launch {
-                        settingsRepo.settingsFlow.collect { preferYtDlpCache = it.preferYoutubeDlForYouTube }
+                        settingsRepo.settingsFlow.collect { s ->
+                            preferYtDlpCache = s.preferYoutubeDlForYouTube
+                            translationConfigCache = TranslationRuntimeConfig(
+                                mode = s.translationMode,
+                                enabledEngineIds = s.enabledTranslationEngines,
+                                useDictionaryBeforeApi = s.useDictionaryBeforeApi,
+                                customLibreUrl = s.customLibreTranslateUrl,
+                            )
+                        }
                     }
                     return vm as T
                 }

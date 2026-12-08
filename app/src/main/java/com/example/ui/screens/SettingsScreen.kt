@@ -39,10 +39,13 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import com.example.domain.model.SrtExportMode
 import com.example.domain.model.SupportedLanguages
+import com.example.domain.model.TranslationMode
+import com.example.ui.components.ExternalDictionaryCard
 import com.example.ui.components.SectionHeader
 import com.example.ui.components.StatusPill
 import com.example.ui.components.TonalFlatCard
 import com.example.ui.components.TonalSegmentedRow
+import com.example.ui.components.TranslationApiSettingsCard
 import com.example.ui.state.VietDubUiState
 import com.example.ui.theme.VietDubAccent
 import com.example.ui.theme.VietDubBg
@@ -63,6 +66,14 @@ fun SettingsScreen(
     uiState: VietDubUiState,
     onSetDefaultExportMode: (SrtExportMode) -> Unit,
     onSetPreferYoutubeDlForYouTube: (Boolean) -> Unit,
+    onSetTranslationMode: (TranslationMode) -> Unit,
+    onToggleTranslationEngine: (engineId: String, enabled: Boolean) -> Unit,
+    onSetUseDictionaryBeforeApi: (Boolean) -> Unit,
+    onSaveCustomLibreUrl: (String) -> Unit,
+    onPickDictionaryFileReplace: () -> Unit,
+    onPickDictionaryFileAppend: () -> Unit,
+    onImportDictionaryText: (rawText: String, append: Boolean) -> Unit,
+    onClearDictionary: () -> Unit,
     onTogglePreviewVoice: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -113,6 +124,23 @@ fun SettingsScreen(
                 )
             }
 
+            TranslationApiSettingsCard(
+                settings = uiState.settings,
+                onSetTranslationMode = onSetTranslationMode,
+                onToggleEngine = onToggleTranslationEngine,
+                onSaveCustomLibreUrl = onSaveCustomLibreUrl,
+            )
+
+            ExternalDictionaryCard(
+                stats = uiState.dictionaryStats,
+                useDictionaryBeforeApi = uiState.settings.useDictionaryBeforeApi,
+                onSetUseDictionaryBeforeApi = onSetUseDictionaryBeforeApi,
+                onPickDictionaryFileReplace = onPickDictionaryFileReplace,
+                onPickDictionaryFileAppend = onPickDictionaryFileAppend,
+                onImportDictionaryText = onImportDictionaryText,
+                onClearDictionary = onClearDictionary,
+            )
+
             TonalFlatCard(borderColor = VietDubBorderActive) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -121,12 +149,12 @@ fun SettingsScreen(
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = "Bộ dịch mặc định",
+                            text = "Cặp ngôn ngữ đang chọn",
                             style = MaterialTheme.typography.titleSmall,
                             color = VietDubTextPrimary,
                         )
                         Text(
-                            text = "Google Dịch miễn phí trực tiếp bằng mạng điện thoại (${SupportedLanguages.labelFor(uiState.settings.sourceLang)} → ${SupportedLanguages.labelFor(uiState.settings.targetLang)})",
+                            text = "${SupportedLanguages.labelFor(uiState.settings.sourceLang)} → ${SupportedLanguages.labelFor(uiState.settings.targetLang)} · Trực tiếp trên điện thoại",
                             style = MaterialTheme.typography.bodySmall,
                             color = VietDubTextSecondary,
                         )

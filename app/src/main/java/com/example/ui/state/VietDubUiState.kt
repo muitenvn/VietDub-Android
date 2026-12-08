@@ -2,6 +2,7 @@ package com.example.ui.state
 
 import com.example.data.storage.UserSettings
 import com.example.domain.model.CharacterRole
+import com.example.domain.model.ExternalDictionaryStats
 import com.example.domain.model.InputSourceTab
 import com.example.domain.model.ResultDisplayMode
 import com.example.domain.model.SrtExportMode
@@ -96,6 +97,7 @@ data class VietDubUiState(
     val manualTranscriptInput: String = "",
     val importedFileName: String? = null,
     val settings: UserSettings = UserSettings(),
+    val dictionaryStats: ExternalDictionaryStats = ExternalDictionaryStats(),
     val availableVoices: List<VoiceOption> = emptyList(),
     val isPreviewingVoice: Boolean = false,
     val previewingVoiceId: String? = null,

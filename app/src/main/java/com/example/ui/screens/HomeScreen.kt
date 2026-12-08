@@ -61,6 +61,7 @@ import com.example.R
 import com.example.domain.model.InputSourceTab
 import com.example.domain.model.LanguageOption
 import com.example.domain.model.SupportedLanguages
+import com.example.domain.model.TranslationMode
 import com.example.domain.model.VoiceOption
 import com.example.ui.components.SectionHeader
 import com.example.ui.components.StatusPill
@@ -91,6 +92,8 @@ fun HomeScreen(
     onPickSubtitleFile: () -> Unit,
     onSelectSourceLang: (String) -> Unit,
     onSelectTargetLang: (String) -> Unit,
+    onSelectTranslationMode: (TranslationMode) -> Unit,
+    onOpenDictionarySettings: () -> Unit,
     onSelectVoice: (VoiceOption) -> Unit,
     onTogglePreviewVoice: () -> Unit,
     onStartTranslate: () -> Unit,
@@ -200,12 +203,17 @@ fun HomeScreen(
                 )
             }
 
-            // Khối chọn ngôn ngữ nguồn & đích
+            // Khối chọn ngôn ngữ nguồn & đích + chế độ dịch nhanh
             LanguageSelectorCard(
                 sourceLang = uiState.settings.sourceLang,
                 targetLang = uiState.settings.targetLang,
+                translationMode = uiState.settings.translationMode,
+                enabledApiCount = uiState.settings.enabledTranslationEngines.size,
+                dictionaryEntryCount = uiState.dictionaryStats.entryCount,
                 onSelectSourceLang = onSelectSourceLang,
                 onSelectTargetLang = onSelectTargetLang,
+                onSelectTranslationMode = onSelectTranslationMode,
+                onOpenDictionarySettings = onOpenDictionarySettings,
             )
 
             // Khối chọn giọng đọc + nút Nghe thử Android TTS
@@ -475,13 +483,33 @@ private fun ManualOrFileInputCard(
 private fun LanguageSelectorCard(
     sourceLang: String,
     targetLang: String,
+    translationMode: TranslationMode,
+    enabledApiCount: Int,
+    dictionaryEntryCount: Int,
     onSelectSourceLang: (String) -> Unit,
     onSelectTargetLang: (String) -> Unit,
+    onSelectTranslationMode: (TranslationMode) -> Unit,
+    onOpenDictionarySettings: () -> Unit,
 ) {
+    val subtitle = when (translationMode) {
+        TranslationMode.MULTI_API_FAST -> if (dictionaryEntryCount > 0) {
+            "Đa API song song ($enabledApiCount API) + Từ điển ngoài ($dictionaryEntryCount mục)"
+        } else {
+            "Đa API song song ($enabledApiCount API miễn phí) · Giữ chuẩn mốc thời gian"
+        }
+        TranslationMode.DICTIONARY_ONLY_OFFLINE -> if (dictionaryEntryCount > 0) {
+            "Dịch offline 0 API bằng từ điển ngoài ($dictionaryEntryCount mục)"
+        } else {
+            "Chế độ Từ điển ngoài (0 API) · Chưa nạp tệp từ điển"
+        }
+        TranslationMode.SINGLE_GOOGLE_FREE ->
+            "Google Dịch miễn phí · Giữ chuẩn mốc thời gian từng câu"
+    }
+
     TonalFlatCard {
         SectionHeader(
-            title = "Ngôn ngữ dịch",
-            subtitle = "Google Dịch miễn phí · Giữ chuẩn mốc thời gian từng câu",
+            title = "Ngôn ngữ & tốc độ dịch",
+            subtitle = subtitle,
         )
 
         Row(
@@ -513,6 +541,31 @@ private fun LanguageSelectorCard(
                 modifier = Modifier.weight(1f),
                 testTag = "target_lang_selector",
             )
+        }
+
+        TonalSegmentedRow(
+            options = TranslationMode.entries.map { it.name to it.shortLabel },
+            selectedKey = translationMode.name,
+            onSelect = { key -> onSelectTranslationMode(TranslationMode.valueOf(key)) },
+            testTagPrefix = "home_translation_mode",
+        )
+
+        if (translationMode == TranslationMode.DICTIONARY_ONLY_OFFLINE && dictionaryEntryCount == 0) {
+            OutlinedButton(
+                onClick = onOpenDictionarySettings,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 48.dp)
+                    .testTag("home_open_dictionary_settings_button"),
+                shape = RoundedCornerShape(10.dp),
+                border = BorderStroke(1.dp, VietDubWarning),
+                colors = ButtonDefaults.outlinedButtonColors(
+                    containerColor = VietDubSurface2,
+                    contentColor = VietDubWarning,
+                ),
+            ) {
+                Text("Nạp tệp từ điển ngoài trong Cài đặt")
+            }
         }
     }
 }

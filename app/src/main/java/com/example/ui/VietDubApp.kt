@@ -121,6 +121,24 @@ fun VietDubApp(
         }
     }
 
+    // SAF chọn tệp từ điển ngoài (.txt / .tsv / .csv / .json) thay mới
+    val openDictionaryReplaceLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            viewModel.importExternalDictionaryFile(uri, append = false)
+        }
+    }
+
+    // SAF chọn tệp từ điển ngoài để gộp thêm
+    val openDictionaryAppendLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            viewModel.importExternalDictionaryFile(uri, append = true)
+        }
+    }
+
     BoxWithConstraints(
         modifier = Modifier
             .fillMaxSize()
@@ -188,6 +206,12 @@ fun VietDubApp(
                         onLaunchMp4SafSave = { suggestedName ->
                             createMp4Launcher.launch(suggestedName)
                         },
+                        onPickDictionaryReplace = {
+                            openDictionaryReplaceLauncher.launch(arrayOf("*/*"))
+                        },
+                        onPickDictionaryAppend = {
+                            openDictionaryAppendLauncher.launch(arrayOf("*/*"))
+                        },
                         modifier = Modifier.padding(innerPadding),
                     )
                 }
@@ -254,6 +278,12 @@ fun VietDubApp(
                     onLaunchMp4SafSave = { suggestedName ->
                         createMp4Launcher.launch(suggestedName)
                     },
+                    onPickDictionaryReplace = {
+                        openDictionaryReplaceLauncher.launch(arrayOf("*/*"))
+                    },
+                    onPickDictionaryAppend = {
+                        openDictionaryAppendLauncher.launch(arrayOf("*/*"))
+                    },
                     modifier = Modifier.padding(innerPadding),
                 )
             }
@@ -269,6 +299,8 @@ private fun VietDubTabContent(
     onLaunchSafSave: (String) -> Unit,
     onOpenLocalVideoPicker: () -> Unit,
     onLaunchMp4SafSave: (String) -> Unit,
+    onPickDictionaryReplace: () -> Unit,
+    onPickDictionaryAppend: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     when (uiState.currentTab) {
@@ -281,6 +313,8 @@ private fun VietDubTabContent(
             onPickSubtitleFile = onOpenSubtitlePicker,
             onSelectSourceLang = viewModel::setSourceLang,
             onSelectTargetLang = viewModel::setTargetLang,
+            onSelectTranslationMode = viewModel::setTranslationMode,
+            onOpenDictionarySettings = { viewModel.selectTab(AppTab.SETTINGS) },
             onSelectVoice = viewModel::selectVoice,
             onTogglePreviewVoice = viewModel::toggleVoicePreview,
             onStartTranslate = viewModel::startTranslationJob,
@@ -337,6 +371,14 @@ private fun VietDubTabContent(
             uiState = uiState,
             onSetDefaultExportMode = viewModel::setDefaultExportMode,
             onSetPreferYoutubeDlForYouTube = viewModel::setPreferYoutubeDlForYouTube,
+            onSetTranslationMode = viewModel::setTranslationMode,
+            onToggleTranslationEngine = viewModel::setTranslationEngineEnabled,
+            onSetUseDictionaryBeforeApi = viewModel::setUseDictionaryBeforeApi,
+            onSaveCustomLibreUrl = viewModel::setCustomLibreTranslateUrl,
+            onPickDictionaryFileReplace = onPickDictionaryReplace,
+            onPickDictionaryFileAppend = onPickDictionaryAppend,
+            onImportDictionaryText = viewModel::importExternalDictionaryText,
+            onClearDictionary = viewModel::clearExternalDictionary,
             onTogglePreviewVoice = viewModel::toggleVoicePreview,
             modifier = modifier,
         )
