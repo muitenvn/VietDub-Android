@@ -9,30 +9,34 @@ import com.example.domain.model.DubbedAudioSegment
 import com.example.domain.model.VietDubException
 import com.example.domain.provider.MediaMuxer
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import java.io.BufferedInputStream
-import java.io.BufferedOutputStream
+import java.io.Closeable
 import java.io.File
 import java.io.FileInputStream
-import java.io.FileOutputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import kotlin.math.ceil
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
 
 /**
- * Ghép video lồng tiếng MP4 trực tiếp trên máy bằng Android MediaExtractor + MediaCodec + MediaMuxer:
- * - Tự giữ nguyên sample rate gốc của video (44100/48000Hz) -> không bị lệch nhịp tích lũy và giải mã nhanh hơn 3-5x.
- * - Nạp WAV lồng tiếng theo cửa sổ trượt (lazy window) -> không tốn RAM / không OOM với video dài.
- * - Mã hóa AAC và đan xen (interleave) trực tiếp khung hình + âm thanh theo PTS -> bỏ bước ghi tệp tạm AAC và phát mượt trên mọi trình phát.
+ * Ghép video lồng tiếng MP4 tốc độ cao trực tiếp trên máy bằng Android MediaExtractor + MediaCodec + MediaMuxer:
+ * - Chạy 1 lượt song song (Producer giải mã + trộn PCM trong RAM -> Channel -> Consumer mã hóa AAC + đan xen video).
+ * - Loại bỏ hoàn toàn 2 tệp tạm PCM khổng lồ (orig.pcm & mixed.pcm) -> tiết kiệm hàng trăm MB đọc/ghi bộ nhớ flash.
+ * - Không ngủ chờ 1ms thừa giữa các khung AAC, dùng Direct ByteBuffer cho khung hình video (không sao chép JNI)
+ *   và bộ lấy mẫu lại WAV bằng số nguyên cố định (fixed-point).
+ * - Nếu tắt âm gốc (0%), tự dùng đúng tần số WAV của TTS (22050/24000Hz) -> bỏ hoàn toàn bước resample WAV và giảm nửa số mẫu AAC.
  */
 class AndroidNativeMediaMuxer : MediaMuxer {
 
     override val id: String = "android_native_media_muxer"
-    override val displayName: String = "Ghép lồng tiếng MP4 trực tiếp trên máy (MediaCodec)"
+    override val displayName: String = "Ghép lồng tiếng MP4 song song trên máy (MediaCodec)"
     override val isReady: Boolean = true
 
     override suspend fun muxDubbedVideo(
@@ -53,86 +57,120 @@ class AndroidNativeMediaMuxer : MediaMuxer {
         outFile.parentFile?.mkdirs()
         if (outFile.exists()) outFile.delete()
 
-        val tempDir = File(outFile.parentFile, "mux_tmp_${System.currentTimeMillis()}").apply { mkdirs() }
-        val origPcmFile = File(tempDir, "orig.pcm")
-        val mixedPcmFile = File(tempDir, "mixed.pcm")
+        onProgress(0.01f)
+        val probe = probeSourceVideo(videoPath)
+        if (probe.videoTrackIndex < 0) {
+            throw VietDubException.ExtractorFailed("Tệp nguồn không chứa luồng hình ảnh hợp lệ.")
+        }
 
-        try {
-            onProgress(0.02f)
-            val probe = probeSourceVideo(videoPath)
-            if (probe.videoTrackIndex < 0) {
-                throw VietDubException.ExtractorFailed("Tệp nguồn không chứa luồng hình ảnh hợp lệ.")
-            }
+        val safeOrigVolume = originalAudioVolume.coerceIn(0f, 1f)
+        val safeDubVolume = dubbedAudioVolume.coerceIn(0f, 2f)
+        val safeReleaseMs = duckingReleaseMs.coerceAtLeast(100L)
+        val hasOrigAudio = probe.audioTrackIndex >= 0 && safeOrigVolume > 0.001f
 
-            // Dùng đúng sample rate của audio gốc (44100/48000Hz) để không cần resample cả video -> hết lệch nhịp & nhanh gấp nhiều lần
-            val workingSampleRate = if (probe.audioSampleRate in SUPPORTED_AAC_SAMPLE_RATES) {
+        // Chọn tần số làm việc tối ưu:
+        // - Có âm gốc -> giữ đúng tần số âm gốc (44100/48000Hz) để không resample cả video và không lệch nhịp.
+        // - Tắt âm gốc (0%) -> giữ đúng tần số WAV của TTS (22050/24000Hz) để không resample WAV và giảm 50% khối lượng mã hóa AAC.
+        val workingSampleRate = if (hasOrigAudio) {
+            if (probe.audioSampleRate in SUPPORTED_AAC_SAMPLE_RATES) {
                 probe.audioSampleRate
             } else {
                 DEFAULT_SAMPLE_RATE
             }
-
-            val safeOrigVolume = originalAudioVolume.coerceIn(0f, 1f)
-            val origSampleCount: Long = if (probe.audioTrackIndex >= 0 && safeOrigVolume > 0.001f) {
-                decodeAudioTrackToMonoPcm(
-                    videoPath = videoPath,
-                    audioTrackIndex = probe.audioTrackIndex,
-                    durationUs = probe.durationUs,
-                    targetSampleRate = workingSampleRate,
-                    outPcmFile = origPcmFile,
-                    onProgress = { p -> onProgress(0.02f + p * 0.28f) },
-                )
+        } else {
+            val wavRate = probeFirstValidWavSampleRate(segments)
+            if (wavRate != null && wavRate in SUPPORTED_AAC_SAMPLE_RATES) {
+                wavRate
+            } else if (probe.audioSampleRate in SUPPORTED_AAC_SAMPLE_RATES) {
+                probe.audioSampleRate
             } else {
-                onProgress(0.30f)
-                0L
+                DEFAULT_SAMPLE_RATE
             }
-
-            currentCoroutineContext().ensureActive()
-
-            val videoDurationSamples = if (probe.durationUs > 0L) {
-                (probe.durationUs * workingSampleRate) / 1_000_000L
-            } else {
-                0L
-            }
-            val maxSegmentEndMs = segments.maxOfOrNull { it.endMs } ?: 0L
-            val segmentSamples = (maxSegmentEndMs * workingSampleRate) / 1000L + (workingSampleRate / 2)
-            val totalSamples = max(max(origSampleCount, videoDurationSamples), segmentSamples)
-                .coerceAtLeast(workingSampleRate.toLong())
-
-            val effectiveSamples = mixAudioTimelineStreaming(
-                origPcmFile = if (origPcmFile.exists()) origPcmFile else null,
-                totalSamples = totalSamples,
-                workingSampleRate = workingSampleRate,
-                segments = segments,
-                originalVolumeDucked = safeOrigVolume,
-                dubbedVolume = dubbedAudioVolume.coerceIn(0f, 2f),
-                duckingReleaseMs = duckingReleaseMs.coerceAtLeast(100L),
-                mixedPcmFile = mixedPcmFile,
-                onProgress = { p -> onProgress(0.30f + p * 0.30f) },
-            )
-
-            // Xóa ngay orig.pcm khi đã trộn xong để giải phóng bộ nhớ trống cho thiết bị
-            runCatching { origPcmFile.delete() }
-            currentCoroutineContext().ensureActive()
-
-            encodeAndInterleaveMp4(
-                videoPath = videoPath,
-                videoTrackIndex = probe.videoTrackIndex,
-                mixedPcmFile = mixedPcmFile,
-                workingSampleRate = workingSampleRate,
-                totalSamples = effectiveSamples,
-                outputPath = outFile.absolutePath,
-                onProgress = { p -> onProgress(0.60f + p * 0.40f) },
-            )
-
-            if (!outFile.exists() || outFile.length() == 0L) {
-                throw VietDubException.ExtractorFailed("Xuất video MP4 thất bại (tệp đầu ra trống).")
-            }
-
-            onProgress(1.0f)
-            outFile.absolutePath
-        } finally {
-            runCatching { tempDir.deleteRecursively() }
         }
+
+        // Chỉ đọc header WAV (~44 byte) để xếp lịch timeline trước khi chạy luồng song song
+        val scheduled = ArrayList<ScheduledSegment>(segments.size)
+        var previousEndSample = 0L
+        val sortedSegments = segments.sortedBy { it.startMs }
+        for (seg in sortedSegments) {
+            currentCoroutineContext().ensureActive()
+            val file = File(seg.audioFilePath)
+            val estSamples = probeWavSampleCountAtRate(file, workingSampleRate)
+            if (estSamples > 0) {
+                val desiredStart = (seg.startMs.coerceAtLeast(0L) * workingSampleRate) / 1000L
+                val actualStart = max(desiredStart, previousEndSample)
+                scheduled.add(ScheduledSegment(file, actualStart, estSamples))
+                previousEndSample = actualStart + estSamples
+            }
+        }
+
+        val videoDurationSamples = if (probe.durationUs > 0L) {
+            (probe.durationUs * workingSampleRate) / 1_000_000L
+        } else {
+            0L
+        }
+        val minTargetSamples = max(videoDurationSamples, previousEndSample + workingSampleRate / 4)
+            .coerceAtLeast(workingSampleRate.toLong())
+        val maxSafetySamples = if (probe.durationUs > 0L) {
+            minTargetSamples + workingSampleRate.toLong() * 15L
+        } else {
+            Long.MAX_VALUE
+        }
+
+        val pcmChannel = Channel<ByteArray>(capacity = PCM_CHANNEL_CAPACITY)
+
+        try {
+            coroutineScope {
+                // Luồng 1 (Producer): Giải mã âm gốc (nếu bật) + trộn/ducking với WAV trong RAM -> đẩy khối PCM vào Channel
+                val producerJob = launch(Dispatchers.Default) {
+                    try {
+                        produceMixedPcmStream(
+                            videoPath = videoPath,
+                            audioTrackIndex = if (hasOrigAudio) probe.audioTrackIndex else -1,
+                            workingSampleRate = workingSampleRate,
+                            minTargetSamples = minTargetSamples,
+                            maxSafetySamples = maxSafetySamples,
+                            scheduled = scheduled,
+                            originalVolumeDucked = safeOrigVolume,
+                            dubbedVolume = safeDubVolume,
+                            duckingReleaseMs = safeReleaseMs,
+                            pcmChannel = pcmChannel,
+                        )
+                        pcmChannel.close()
+                    } catch (t: Throwable) {
+                        pcmChannel.close(t)
+                        throw t
+                    }
+                }
+
+                // Luồng 2 (Consumer): Mã hóa AAC + đan xen trực tiếp với các gói hình ảnh vào tệp MP4
+                try {
+                    consumeEncodeAndInterleaveMp4(
+                        videoPath = videoPath,
+                        videoTrackIndex = probe.videoTrackIndex,
+                        workingSampleRate = workingSampleRate,
+                        estimatedTotalSamples = minTargetSamples,
+                        pcmChannel = pcmChannel,
+                        outputPath = outFile.absolutePath,
+                        onProgress = onProgress,
+                    )
+                } catch (t: Throwable) {
+                    pcmChannel.cancel()
+                    producerJob.cancel()
+                    throw t
+                }
+            }
+        } catch (t: Throwable) {
+            runCatching { outFile.delete() }
+            throw t
+        }
+
+        if (!outFile.exists() || outFile.length() == 0L) {
+            throw VietDubException.ExtractorFailed("Xuất video MP4 thất bại (tệp đầu ra trống).")
+        }
+
+        onProgress(1.0f)
+        outFile.absolutePath
     }
 
     private data class SourceProbe(
@@ -140,6 +178,20 @@ class AndroidNativeMediaMuxer : MediaMuxer {
         val audioTrackIndex: Int,
         val audioSampleRate: Int,
         val durationUs: Long,
+    )
+
+    private data class ScheduledSegment(
+        val file: File,
+        val startSample: Long,
+        val sampleCount: Int,
+    ) {
+        val endSample: Long get() = startSample + sampleCount
+    }
+
+    private data class QueuedAacFrame(
+        val data: ByteArray,
+        val ptsUs: Long,
+        val flags: Int,
     )
 
     private fun probeSourceVideo(videoPath: String): SourceProbe {
@@ -171,325 +223,397 @@ class AndroidNativeMediaMuxer : MediaMuxer {
         }
     }
 
-    private suspend fun decodeAudioTrackToMonoPcm(
+    private fun probeFirstValidWavSampleRate(segments: List<DubbedAudioSegment>): Int? {
+        for (seg in segments) {
+            val file = File(seg.audioFilePath)
+            val info = readWavHeaderInfo(file) ?: continue
+            if (info.sampleRate > 0 && info.srcFrames > 0) {
+                return info.sampleRate
+            }
+        }
+        return null
+    }
+
+    /**
+     * Bộ giải mã luồng âm thanh gốc dạng kéo theo nhu cầu (streaming pull), trả trực tiếp PCM mono 16-bit
+     * mà không cần ghi ra tệp tạm orig.pcm trên ổ cứng.
+     */
+    private inner class StreamingAudioDecoder(
         videoPath: String,
         audioTrackIndex: Int,
-        durationUs: Long,
-        targetSampleRate: Int,
-        outPcmFile: File,
-        onProgress: (Float) -> Unit,
-    ): Long {
-        val extractor = MediaExtractor()
-        var decoder: MediaCodec? = null
-        var writtenSamples = 0L
+        private val targetSampleRate: Int,
+    ) : Closeable {
+        private val extractor = MediaExtractor()
+        private var decoder: MediaCodec? = null
+        private val bufferInfo = MediaCodec.BufferInfo()
+        private var srcSampleRate = targetSampleRate
+        private var srcChannels = 1
+        private var inputDone = false
+        private var outputDone = false
+        private var fracAccumulator = 0.0
 
-        try {
-            extractor.setDataSource(videoPath)
-            extractor.selectTrack(audioTrackIndex)
-            val inputFormat = extractor.getTrackFormat(audioTrackIndex)
-            val mime = inputFormat.getString(MediaFormat.KEY_MIME) ?: return 0L
+        private var pendingShorts = ShortArray(32768)
+        private var pendingReadPos = 0
+        private var pendingWritePos = 0
+        private var decodeByteScratch = ByteArray(32768)
 
-            var srcSampleRate = if (inputFormat.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
-                inputFormat.getInteger(MediaFormat.KEY_SAMPLE_RATE)
-            } else {
-                targetSampleRate
-            }
-            var srcChannels = if (inputFormat.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) {
-                inputFormat.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
-            } else {
-                1
-            }
-
-            decoder = MediaCodec.createDecoderByType(mime)
-            decoder.configure(inputFormat, null, null, 0)
-            decoder.start()
-
-            val bufferInfo = MediaCodec.BufferInfo()
-            var inputDone = false
-            var outputDone = false
-            var reusableChunk = ByteArray(32768)
-            var reusableWriteBuf = ByteArray(32768)
-            var fracAccumulator = 0.0
-            var lastProgressReportUs = 0L
-
-            BufferedOutputStream(FileOutputStream(outPcmFile), IO_BUFFER_BYTES).use { bos ->
-                while (!outputDone) {
-                    currentCoroutineContext().ensureActive()
-
-                    while (!inputDone) {
-                        val inIdx = decoder.dequeueInputBuffer(0L)
-                        if (inIdx < 0) break
-                        val inBuf = decoder.getInputBuffer(inIdx)!!
-                        val sampleSize = extractor.readSampleData(inBuf, 0)
-                        if (sampleSize < 0) {
-                            decoder.queueInputBuffer(inIdx, 0, 0, 0L, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
-                            inputDone = true
-                        } else {
-                            val pts = extractor.sampleTime
-                            decoder.queueInputBuffer(inIdx, 0, sampleSize, pts, 0)
-                            extractor.advance()
-                            if (durationUs > 0L && pts - lastProgressReportUs >= 500_000L) {
-                                lastProgressReportUs = pts
-                                onProgress((pts.toFloat() / durationUs.toFloat()).coerceIn(0f, 1f))
-                            }
-                        }
+        init {
+            try {
+                extractor.setDataSource(videoPath)
+                extractor.selectTrack(audioTrackIndex)
+                val inputFormat = extractor.getTrackFormat(audioTrackIndex)
+                val mime = inputFormat.getString(MediaFormat.KEY_MIME)
+                if (mime == null) {
+                    outputDone = true
+                } else {
+                    if (inputFormat.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
+                        srcSampleRate = inputFormat.getInteger(MediaFormat.KEY_SAMPLE_RATE)
                     }
-
-                    var firstWait = true
-                    while (!outputDone) {
-                        val outIdx = decoder.dequeueOutputBuffer(bufferInfo, if (firstWait) 1_000L else 0L)
-                        firstWait = false
-                        when {
-                            outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
-                                val newFmt = decoder.outputFormat
-                                if (newFmt.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
-                                    srcSampleRate = newFmt.getInteger(MediaFormat.KEY_SAMPLE_RATE)
-                                }
-                                if (newFmt.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) {
-                                    srcChannels = newFmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
-                                }
-                            }
-                            outIdx >= 0 -> {
-                                if (bufferInfo.size > 0) {
-                                    val outBuf = decoder.getOutputBuffer(outIdx)!!
-                                    outBuf.position(bufferInfo.offset)
-                                    outBuf.limit(bufferInfo.offset + bufferInfo.size)
-                                    if (reusableChunk.size < bufferInfo.size) {
-                                        reusableChunk = ByteArray(bufferInfo.size)
-                                    }
-                                    outBuf.get(reusableChunk, 0, bufferInfo.size)
-
-                                    if (srcSampleRate == targetSampleRate && srcChannels == 1) {
-                                        // Đường cực nhanh: không copy, không resample, ghi thẳng PCM mono!
-                                        bos.write(reusableChunk, 0, bufferInfo.size)
-                                        writtenSamples += (bufferInfo.size / 2)
-                                    } else if (srcSampleRate == targetSampleRate && srcChannels == 2) {
-                                        // Đường nhanh stereo -> mono (không resample)
-                                        val frames = bufferInfo.size / 4
-                                        val neededBytes = frames * 2
-                                        if (reusableWriteBuf.size < neededBytes) {
-                                            reusableWriteBuf = ByteArray(neededBytes)
-                                        }
-                                        downmixStereoToMonoBytes(reusableChunk, frames, reusableWriteBuf)
-                                        bos.write(reusableWriteBuf, 0, neededBytes)
-                                        writtenSamples += frames
-                                    } else {
-                                        val (monoShorts, nextFrac) = pcmBytesToMonoResampledContinuous(
-                                            bytes = reusableChunk,
-                                            byteLen = bufferInfo.size,
-                                            srcSampleRate = srcSampleRate,
-                                            srcChannels = srcChannels,
-                                            targetSampleRate = targetSampleRate,
-                                            initialFracOffset = fracAccumulator,
-                                        )
-                                        fracAccumulator = nextFrac
-                                        val neededBytes = monoShorts.size * 2
-                                        if (reusableWriteBuf.size < neededBytes) {
-                                            reusableWriteBuf = ByteArray(neededBytes)
-                                        }
-                                        writeShortsLittleEndian(bos, monoShorts, reusableWriteBuf)
-                                        writtenSamples += monoShorts.size
-                                    }
-                                }
-                                decoder.releaseOutputBuffer(outIdx, false)
-                                if ((bufferInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
-                                    outputDone = true
-                                }
-                            }
-                            else -> break
-                        }
+                    if (inputFormat.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) {
+                        srcChannels = inputFormat.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
+                    }
+                    decoder = MediaCodec.createDecoderByType(mime).apply {
+                        configure(inputFormat, null, null, 0)
+                        start()
                     }
                 }
+            } catch (t: Throwable) {
+                close()
+                throw t
             }
-            return writtenSamples
-        } finally {
+        }
+
+        val isExhausted: Boolean
+            get() = outputDone && pendingReadPos >= pendingWritePos
+
+        suspend fun readMonoSamples(dst: ShortArray, count: Int): Int {
+            var filled = 0
+            while (filled < count) {
+                val avail = pendingWritePos - pendingReadPos
+                if (avail > 0) {
+                    val toCopy = min(avail, count - filled)
+                    System.arraycopy(pendingShorts, pendingReadPos, dst, filled, toCopy)
+                    pendingReadPos += toCopy
+                    filled += toCopy
+                    if (pendingReadPos >= pendingWritePos) {
+                        pendingReadPos = 0
+                        pendingWritePos = 0
+                    }
+                    continue
+                }
+                if (outputDone) break
+                pumpDecoderOnce()
+            }
+            return filled
+        }
+
+        private suspend fun pumpDecoderOnce() {
+            val codec = decoder ?: run {
+                outputDone = true
+                return
+            }
+            currentCoroutineContext().ensureActive()
+
+            var madeProgress = false
+            // Nạp toàn bộ input buffer đang trống (không chờ)
+            while (!inputDone) {
+                val inIdx = codec.dequeueInputBuffer(0L)
+                if (inIdx < 0) break
+                madeProgress = true
+                val inBuf = codec.getInputBuffer(inIdx)!!
+                val sampleSize = extractor.readSampleData(inBuf, 0)
+                if (sampleSize < 0) {
+                    codec.queueInputBuffer(inIdx, 0, 0, 0L, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                    inputDone = true
+                } else {
+                    val pts = extractor.sampleTime
+                    codec.queueInputBuffer(inIdx, 0, sampleSize, pts, 0)
+                    extractor.advance()
+                }
+            }
+
+            // Rút các gói PCM đã giải mã; chỉ chờ 500µs nếu vòng lặp chưa xử lý được gì
+            while (!outputDone) {
+                val timeoutUs = if (madeProgress) 0L else 500L
+                val outIdx = codec.dequeueOutputBuffer(bufferInfo, timeoutUs)
+                when {
+                    outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
+                        madeProgress = true
+                        val newFmt = codec.outputFormat
+                        if (newFmt.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
+                            srcSampleRate = newFmt.getInteger(MediaFormat.KEY_SAMPLE_RATE)
+                        }
+                        if (newFmt.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) {
+                            srcChannels = newFmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
+                        }
+                    }
+                    outIdx >= 0 -> {
+                        madeProgress = true
+                        val size = bufferInfo.size
+                        if (size > 0) {
+                            val outBuf = codec.getOutputBuffer(outIdx)!!
+                            outBuf.position(bufferInfo.offset)
+                            outBuf.limit(bufferInfo.offset + size)
+                            appendDecodedBuffer(outBuf, size)
+                        }
+                        codec.releaseOutputBuffer(outIdx, false)
+                        if ((bufferInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
+                            outputDone = true
+                        }
+                        if (pendingWritePos - pendingReadPos >= STREAM_CHUNK_SAMPLES) {
+                            break
+                        }
+                    }
+                    else -> break
+                }
+            }
+        }
+
+        private fun ensurePendingCapacity(additional: Int) {
+            val used = pendingWritePos - pendingReadPos
+            if (pendingReadPos > 0 && pendingShorts.size - pendingWritePos < additional) {
+                System.arraycopy(pendingShorts, pendingReadPos, pendingShorts, 0, used)
+                pendingReadPos = 0
+                pendingWritePos = used
+            }
+            val required = pendingWritePos + additional
+            if (required > pendingShorts.size) {
+                val nextCap = max(required, pendingShorts.size * 2)
+                pendingShorts = pendingShorts.copyOf(nextCap)
+            }
+        }
+
+        private fun appendDecodedBuffer(outBuf: ByteBuffer, byteLen: Int) {
+            if (srcSampleRate == targetSampleRate && srcChannels == 1) {
+                val samples = byteLen / 2
+                ensurePendingCapacity(samples)
+                outBuf.order(ByteOrder.LITTLE_ENDIAN).asShortBuffer().get(pendingShorts, pendingWritePos, samples)
+                pendingWritePos += samples
+            } else if (srcSampleRate == targetSampleRate && srcChannels == 2) {
+                val frames = byteLen / 4
+                ensurePendingCapacity(frames)
+                if (decodeByteScratch.size < byteLen) {
+                    decodeByteScratch = ByteArray(byteLen)
+                }
+                outBuf.get(decodeByteScratch, 0, byteLen)
+                var dst = pendingWritePos
+                for (i in 0 until frames) {
+                    val sIdx = i shl 2
+                    val left = (decodeByteScratch[sIdx + 1].toInt() shl 8) or (decodeByteScratch[sIdx].toInt() and 0xFF)
+                    val right = (decodeByteScratch[sIdx + 3].toInt() shl 8) or (decodeByteScratch[sIdx + 2].toInt() and 0xFF)
+                    pendingShorts[dst++] = ((left + right) shr 1).toShort()
+                }
+                pendingWritePos = dst
+            } else {
+                if (decodeByteScratch.size < byteLen) {
+                    decodeByteScratch = ByteArray(byteLen)
+                }
+                outBuf.get(decodeByteScratch, 0, byteLen)
+                val (monoShorts, nextFrac) = pcmBytesToMonoResampledContinuous(
+                    bytes = decodeByteScratch,
+                    byteLen = byteLen,
+                    srcSampleRate = srcSampleRate,
+                    srcChannels = srcChannels,
+                    targetSampleRate = targetSampleRate,
+                    initialFracOffset = fracAccumulator,
+                )
+                fracAccumulator = nextFrac
+                if (monoShorts.isNotEmpty()) {
+                    ensurePendingCapacity(monoShorts.size)
+                    System.arraycopy(monoShorts, 0, pendingShorts, pendingWritePos, monoShorts.size)
+                    pendingWritePos += monoShorts.size
+                }
+            }
+        }
+
+        override fun close() {
             runCatching { decoder?.stop() }
             runCatching { decoder?.release() }
+            decoder = null
             runCatching { extractor.release() }
         }
     }
 
-    private data class ScheduledSegment(
-        val file: File,
-        val startSample: Long,
-        val sampleCount: Int,
-    ) {
-        val endSample: Long get() = startSample + sampleCount
-    }
-
-    private suspend fun mixAudioTimelineStreaming(
-        origPcmFile: File?,
-        totalSamples: Long,
+    private suspend fun produceMixedPcmStream(
+        videoPath: String,
+        audioTrackIndex: Int,
         workingSampleRate: Int,
-        segments: List<DubbedAudioSegment>,
+        minTargetSamples: Long,
+        maxSafetySamples: Long,
+        scheduled: List<ScheduledSegment>,
         originalVolumeDucked: Float,
         dubbedVolume: Float,
         duckingReleaseMs: Long,
-        mixedPcmFile: File,
-        onProgress: (Float) -> Unit,
-    ): Long {
-        // Chỉ đọc header WAV (~44 byte) để xếp lịch timeline -> gần như 0 RAM kể cả video dài 2 giờ
-        val scheduled = ArrayList<ScheduledSegment>(segments.size)
-        var previousEndSample = 0L
-        val sortedSegments = segments.sortedBy { it.startMs }
-
-        for (seg in sortedSegments) {
-            currentCoroutineContext().ensureActive()
-            val file = File(seg.audioFilePath)
-            val estSamples = probeWavSampleCountAtRate(file, workingSampleRate)
-            if (estSamples > 0) {
-                val desiredStart = (seg.startMs.coerceAtLeast(0L) * workingSampleRate) / 1000L
-                val actualStart = max(desiredStart, previousEndSample)
-                scheduled.add(ScheduledSegment(file, actualStart, estSamples))
-                previousEndSample = actualStart + estSamples
-            }
-        }
-
-        val effectiveTotalSamples = max(totalSamples, previousEndSample + workingSampleRate / 4)
+        pcmChannel: Channel<ByteArray>,
+    ) {
         val releaseSamples = (duckingReleaseMs * workingSampleRate) / 1000L
         val attackSamples = (80L * workingSampleRate) / 1000L
+        val invAttack = if (attackSamples > 0L) (1f - originalVolumeDucked) / attackSamples.toFloat() else 0f
+        val invRelease = if (releaseSamples > 0L) (1f - originalVolumeDucked) / releaseSamples.toFloat() else 0f
 
-        val chunkSize = workingSampleRate * 2 // 2 giây mỗi khối I/O
-        val origBuf = ByteArray(chunkSize * 2)
-        val outBuf = ByteArray(chunkSize * 2)
+        val chunkSize = STREAM_CHUNK_SAMPLES
+        val origShorts = ShortArray(chunkSize)
         val duckFactors = FloatArray(chunkSize)
         val dubSums = FloatArray(chunkSize)
 
-        // Bộ nhớ đệm trượt: chỉ giữ PCM của những đoạn nằm trong cửa sổ hiện tại
+        // Bộ nhớ đệm trượt: chỉ giữ PCM của các câu WAV nằm trong cửa sổ thời gian hiện tại
         val activeCache = HashMap<Int, ShortArray>()
         var firstPotentialIdx = 0
+        val activeIndices = ArrayList<Int>(8)
 
-        val origStream = origPcmFile?.let { BufferedInputStream(FileInputStream(it), IO_BUFFER_BYTES) }
-        val mixedStream = BufferedOutputStream(FileOutputStream(mixedPcmFile), IO_BUFFER_BYTES)
+        val decoder = if (audioTrackIndex >= 0) {
+            StreamingAudioDecoder(videoPath, audioTrackIndex, workingSampleRate)
+        } else {
+            null
+        }
 
-        origStream.use { ois ->
-            mixedStream.use { mos ->
-                var cursor = 0L
-                while (cursor < effectiveTotalSamples) {
-                    currentCoroutineContext().ensureActive()
-                    val count = min(chunkSize.toLong(), effectiveTotalSamples - cursor).toInt()
-                    val bytesNeeded = count * 2
+        decoder.use { dec ->
+            var cursor = 0L
+            while (cursor < maxSafetySamples) {
+                currentCoroutineContext().ensureActive()
 
-                    var readTotal = 0
-                    if (ois != null) {
-                        while (readTotal < bytesNeeded) {
-                            val r = ois.read(origBuf, readTotal, bytesNeeded - readTotal)
-                            if (r <= 0) break
-                            readTotal += r
-                        }
-                    }
-                    if (readTotal < bytesNeeded) {
-                        origBuf.fill(0, readTotal, bytesNeeded)
-                    }
-
-                    val windowStart = cursor - releaseSamples
-                    val windowEnd = cursor + count + attackSamples
-
-                    // Giải phóng các đoạn đã đi qua cửa sổ
-                    while (firstPotentialIdx < scheduled.size && scheduled[firstPotentialIdx].endSample < windowStart) {
-                        activeCache.remove(firstPotentialIdx)
-                        firstPotentialIdx++
-                    }
-
-                    val activeIndices = mutableListOf<Int>()
-                    var scanIdx = firstPotentialIdx
-                    while (scanIdx < scheduled.size && scheduled[scanIdx].startSample <= windowEnd) {
-                        if (scheduled[scanIdx].endSample >= windowStart) {
-                            activeIndices.add(scanIdx)
-                        }
-                        scanIdx++
-                    }
-
-                    if (activeIndices.isEmpty()) {
-                        mos.write(origBuf, 0, bytesNeeded)
-                    } else {
-                        duckFactors.fill(1.0f, 0, count)
-                        dubSums.fill(0f, 0, count)
-
-                        for (segIdx in activeIndices) {
-                            val sched = scheduled[segIdx]
-                            val segSamples = activeCache.getOrPut(segIdx) {
-                                readWavToMonoResampled(sched.file, workingSampleRate)
-                            }
-                            if (segSamples.isEmpty()) continue
-                            val actualEnd = sched.startSample + segSamples.size
-
-                            // 1. Vùng attack (giảm dần âm gốc trước khi câu lồng bắt đầu)
-                            val attStartGlobal = max(cursor, sched.startSample - attackSamples)
-                            val attEndGlobal = min(cursor + count, sched.startSample)
-                            if (attStartGlobal < attEndGlobal) {
-                                val iStart = (attStartGlobal - cursor).toInt()
-                                val iEnd = (attEndGlobal - cursor).toInt()
-                                val invAttack = (1f - originalVolumeDucked) / attackSamples.toFloat()
-                                for (i in iStart until iEnd) {
-                                    val ramp = originalVolumeDucked + (sched.startSample - (cursor + i)).toFloat() * invAttack
-                                    if (ramp < duckFactors[i]) duckFactors[i] = ramp
-                                }
-                            }
-
-                            // 2. Vùng đang đọc lồng tiếng
-                            val segStartGlobal = max(cursor, sched.startSample)
-                            val segEndGlobal = min(cursor + count, actualEnd)
-                            if (segStartGlobal < segEndGlobal) {
-                                val iStart = (segStartGlobal - cursor).toInt()
-                                val iEnd = (segEndGlobal - cursor).toInt()
-                                var segOffset = (segStartGlobal - sched.startSample).toInt()
-                                for (i in iStart until iEnd) {
-                                    dubSums[i] += segSamples[segOffset++].toFloat()
-                                    if (originalVolumeDucked < duckFactors[i]) duckFactors[i] = originalVolumeDucked
-                                }
-                            }
-
-                            // 3. Vùng release (tăng dần âm gốc trở lại 100% sau khi ngưng đọc)
-                            val relStartGlobal = max(cursor, actualEnd)
-                            val relEndGlobal = min(cursor + count, actualEnd + releaseSamples)
-                            if (relStartGlobal < relEndGlobal) {
-                                val iStart = (relStartGlobal - cursor).toInt()
-                                val iEnd = (relEndGlobal - cursor).toInt()
-                                val invRelease = (1f - originalVolumeDucked) / releaseSamples.toFloat()
-                                for (i in iStart until iEnd) {
-                                    val ramp = originalVolumeDucked + ((cursor + i) - actualEnd).toFloat() * invRelease
-                                    if (ramp < duckFactors[i]) duckFactors[i] = ramp
-                                }
-                            }
-                        }
-
-                        for (i in 0 until count) {
-                            val bIdx = i shl 1
-                            val lo = origBuf[bIdx].toInt() and 0xFF
-                            val hi = origBuf[bIdx + 1].toInt()
-                            val origSample = (hi shl 8) or lo
-                            val mixedFloat = origSample * duckFactors[i] + dubSums[i] * dubbedVolume
-                            val clamped = mixedFloat.roundToInt().coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
-                            outBuf[bIdx] = (clamped and 0xFF).toByte()
-                            outBuf[bIdx + 1] = ((clamped shr 8) and 0xFF).toByte()
-                        }
-                        mos.write(outBuf, 0, bytesNeeded)
-                    }
-
-                    cursor += count
-                    onProgress((cursor.toFloat() / effectiveTotalSamples.toFloat()).coerceIn(0f, 1f))
+                val decRead = if (dec != null && !dec.isExhausted) {
+                    dec.readMonoSamples(origShorts, chunkSize)
+                } else {
+                    0
                 }
+
+                val count: Int = if (decRead > 0) {
+                    if (decRead < chunkSize && cursor + decRead < minTargetSamples) {
+                        val targetEnd = min(chunkSize.toLong(), minTargetSamples - cursor).toInt()
+                        origShorts.fill(0, decRead, targetEnd)
+                        targetEnd
+                    } else {
+                        decRead
+                    }
+                } else {
+                    if (cursor >= minTargetSamples) break
+                    val remaining = min(chunkSize.toLong(), minTargetSamples - cursor).toInt()
+                    origShorts.fill(0, 0, remaining)
+                    remaining
+                }
+
+                if (count <= 0) break
+
+                val windowStart = cursor - releaseSamples
+                val windowEnd = cursor + count + attackSamples
+
+                // Giải phóng ngay WAV của các câu đã qua khỏi cửa sổ
+                while (firstPotentialIdx < scheduled.size && scheduled[firstPotentialIdx].endSample < windowStart) {
+                    activeCache.remove(firstPotentialIdx)
+                    firstPotentialIdx++
+                }
+
+                activeIndices.clear()
+                var scanIdx = firstPotentialIdx
+                while (scanIdx < scheduled.size && scheduled[scanIdx].startSample <= windowEnd) {
+                    if (scheduled[scanIdx].endSample >= windowStart) {
+                        activeIndices.add(scanIdx)
+                    }
+                    scanIdx++
+                }
+
+                val outBytes = ByteArray(count shl 1)
+                if (activeIndices.isEmpty()) {
+                    // Nhánh cực nhanh: không có câu lồng tiếng trong đoạn này
+                    if (decRead > 0) {
+                        for (i in 0 until count) {
+                            val s = origShorts[i].toInt()
+                            val bIdx = i shl 1
+                            outBytes[bIdx] = (s and 0xFF).toByte()
+                            outBytes[bIdx + 1] = ((s shr 8) and 0xFF).toByte()
+                        }
+                    }
+                    // Nếu decRead == 0, outBytes đã sẵn toàn 0 (im lặng) -> không cần vòng lặp!
+                } else {
+                    duckFactors.fill(1.0f, 0, count)
+                    dubSums.fill(0f, 0, count)
+
+                    for (k in 0 until activeIndices.size) {
+                        val segIdx = activeIndices[k]
+                        val sched = scheduled[segIdx]
+                        val segSamples = activeCache.getOrPut(segIdx) {
+                            readWavToMonoResampled(sched.file, workingSampleRate)
+                        }
+                        if (segSamples.isEmpty()) continue
+                        val actualEnd = sched.startSample + segSamples.size
+
+                        // 1. Vùng attack (giảm dần âm gốc trước khi câu lồng bắt đầu)
+                        val attStartGlobal = max(cursor, sched.startSample - attackSamples)
+                        val attEndGlobal = min(cursor + count, sched.startSample)
+                        if (attStartGlobal < attEndGlobal && attackSamples > 0L) {
+                            val iStart = (attStartGlobal - cursor).toInt()
+                            val iEnd = (attEndGlobal - cursor).toInt()
+                            var distToStart = (sched.startSample - attStartGlobal).toFloat()
+                            for (i in iStart until iEnd) {
+                                val ramp = originalVolumeDucked + distToStart * invAttack
+                                if (ramp < duckFactors[i]) duckFactors[i] = ramp
+                                distToStart -= 1f
+                            }
+                        }
+
+                        // 2. Vùng đang đọc lồng tiếng
+                        val segStartGlobal = max(cursor, sched.startSample)
+                        val segEndGlobal = min(cursor + count, actualEnd)
+                        if (segStartGlobal < segEndGlobal) {
+                            val iStart = (segStartGlobal - cursor).toInt()
+                            val iEnd = (segEndGlobal - cursor).toInt()
+                            var segOffset = (segStartGlobal - sched.startSample).toInt()
+                            for (i in iStart until iEnd) {
+                                dubSums[i] += segSamples[segOffset++].toFloat()
+                                if (originalVolumeDucked < duckFactors[i]) duckFactors[i] = originalVolumeDucked
+                            }
+                        }
+
+                        // 3. Vùng release (tăng dần âm gốc trở lại 100% sau khi ngưng đọc)
+                        val relStartGlobal = max(cursor, actualEnd)
+                        val relEndGlobal = min(cursor + count, actualEnd + releaseSamples)
+                        if (relStartGlobal < relEndGlobal && releaseSamples > 0L) {
+                            val iStart = (relStartGlobal - cursor).toInt()
+                            val iEnd = (relEndGlobal - cursor).toInt()
+                            var distFromEnd = (relStartGlobal - actualEnd).toFloat()
+                            for (i in iStart until iEnd) {
+                                val ramp = originalVolumeDucked + distFromEnd * invRelease
+                                if (ramp < duckFactors[i]) duckFactors[i] = ramp
+                                distFromEnd += 1f
+                            }
+                        }
+                    }
+
+                    if (decRead > 0) {
+                        for (i in 0 until count) {
+                            val mixed = (origShorts[i] * duckFactors[i] + dubSums[i] * dubbedVolume).toInt()
+                            val clamped = if (mixed > 32767) 32767 else if (mixed < -32768) -32768 else mixed
+                            val bIdx = i shl 1
+                            outBytes[bIdx] = (clamped and 0xFF).toByte()
+                            outBytes[bIdx + 1] = ((clamped shr 8) and 0xFF).toByte()
+                        }
+                    } else {
+                        for (i in 0 until count) {
+                            val mixed = (dubSums[i] * dubbedVolume).toInt()
+                            val clamped = if (mixed > 32767) 32767 else if (mixed < -32768) -32768 else mixed
+                            val bIdx = i shl 1
+                            outBytes[bIdx] = (clamped and 0xFF).toByte()
+                            outBytes[bIdx + 1] = ((clamped shr 8) and 0xFF).toByte()
+                        }
+                    }
+                }
+
+                pcmChannel.send(outBytes)
+                cursor += count
             }
         }
-        return effectiveTotalSamples
     }
 
-    private data class QueuedAacFrame(
-        val data: ByteArray,
-        val ptsUs: Long,
-        val flags: Int,
-    )
-
     /**
-     * Mã hóa PCM -> AAC và đan xen (interleave) trực tiếp với các gói hình ảnh vào MediaMuxer trong 1 lượt duy nhất.
+     * Consumer: nhận khối PCM đã trộn trực tiếp từ Channel, mã hóa AAC và đan xen với khung hình video vào MediaMuxer.
      */
-    private suspend fun encodeAndInterleaveMp4(
+    private suspend fun consumeEncodeAndInterleaveMp4(
         videoPath: String,
         videoTrackIndex: Int,
-        mixedPcmFile: File,
         workingSampleRate: Int,
-        totalSamples: Long,
+        estimatedTotalSamples: Long,
+        pcmChannel: Channel<ByteArray>,
         outputPath: String,
         onProgress: (Float) -> Unit,
     ) {
@@ -529,17 +653,22 @@ class AndroidNativeMediaMuxer : MediaMuxer {
             } else {
                 1024 * 1024
             }
-            val videoBuf = ByteBuffer.allocate(maxVideoBufSize)
+            // Dùng Direct ByteBuffer để JNI truyền gói hình ảnh trực tiếp không cần sao chép qua mảng Java
+            val videoBuf = ByteBuffer.allocateDirect(maxVideoBufSize)
             val videoInfo = MediaCodec.BufferInfo()
+            val audioMuxInfo = MediaCodec.BufferInfo()
+            val encInfo = MediaCodec.BufferInfo()
             var videoDone = false
 
-            val pcmReadBuf = ByteArray(16384)
-            val encInfo = MediaCodec.BufferInfo()
+            var currentChunk: ByteArray? = null
+            var chunkOffset = 0
             var pcmDone = false
+            var eosQueued = false
             var audioDone = false
             var samplesEncoded = 0L
             var lastAudioPtsUs = -1L
             var lastVideoPtsUs = -1L
+            var lastProgressSamples = 0L
             val preStartAudioQueue = ArrayDeque<QueuedAacFrame>()
 
             fun writeVideoUntil(limitPtsUs: Long) {
@@ -580,92 +709,126 @@ class AndroidNativeMediaMuxer : MediaMuxer {
                 lastAudioPtsUs = monotonicPts
                 // Đan xen các khung hình có PTS <= audio PTS trước khi ghi gói audio
                 writeVideoUntil(monotonicPts)
-                val info = MediaCodec.BufferInfo().apply {
-                    offset = 0
-                    this.size = size
-                    presentationTimeUs = monotonicPts
-                    flags = rawFlags and MediaCodec.BUFFER_FLAG_END_OF_STREAM.inv()
-                }
-                muxer.writeSampleData(muxAudioTrack, buf, info)
+                audioMuxInfo.offset = buf.position()
+                audioMuxInfo.size = size
+                audioMuxInfo.presentationTimeUs = monotonicPts
+                audioMuxInfo.flags = rawFlags and MediaCodec.BUFFER_FLAG_END_OF_STREAM.inv()
+                muxer.writeSampleData(muxAudioTrack, buf, audioMuxInfo)
             }
 
-            var lastProgressSamples = 0L
-            BufferedInputStream(FileInputStream(mixedPcmFile), IO_BUFFER_BYTES).use { pis ->
-                while (!audioDone) {
-                    currentCoroutineContext().ensureActive()
+            while (!audioDone) {
+                currentCoroutineContext().ensureActive()
+                var madeProgress = false
 
-                    while (!pcmDone) {
-                        val inIdx = encoder.dequeueInputBuffer(0L)
-                        if (inIdx < 0) break
-                        val inBuf = encoder.getInputBuffer(inIdx)!!
-                        inBuf.clear()
-                        val maxBytes = min(inBuf.capacity(), pcmReadBuf.size)
-                        val read = pis.read(pcmReadBuf, 0, maxBytes)
-                        if (read <= 0) {
-                            encoder.queueInputBuffer(
-                                inIdx,
-                                0,
-                                0,
-                                (samplesEncoded * 1_000_000L) / workingSampleRate,
-                                MediaCodec.BUFFER_FLAG_END_OF_STREAM,
-                            )
+                // 1. Nạp tối đa các buffer đầu vào AAC đang trống mà không ngủ chờ
+                while (!eosQueued) {
+                    if (!pcmDone && currentChunk == null) {
+                        val poll = pcmChannel.tryReceive()
+                        if (poll.isSuccess) {
+                            currentChunk = poll.getOrNull()
+                            chunkOffset = 0
+                        } else if (poll.isClosed) {
+                            poll.exceptionOrNull()?.let { throw it }
                             pcmDone = true
                         } else {
-                            inBuf.put(pcmReadBuf, 0, read)
-                            val ptsUs = (samplesEncoded * 1_000_000L) / workingSampleRate
-                            encoder.queueInputBuffer(inIdx, 0, read, ptsUs, 0)
-                            samplesEncoded += (read / 2)
-                            if (totalSamples > 0L && samplesEncoded - lastProgressSamples >= workingSampleRate / 2) {
-                                lastProgressSamples = samplesEncoded
-                                onProgress((samplesEncoded.toFloat() / totalSamples.toFloat()).coerceIn(0f, 0.95f))
-                            }
+                            // Producer đang xử lý khối kế tiếp -> chuyển qua rút output AAC trước rồi mới đợi
+                            break
                         }
                     }
 
-                    var firstWait = true
-                    while (!audioDone) {
-                        val outIdx = encoder.dequeueOutputBuffer(encInfo, if (firstWait) 1_000L else 0L)
-                        firstWait = false
-                        when {
-                            outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
-                                if (!muxerStarted) {
-                                    muxAudioTrack = muxer.addTrack(encoder.outputFormat)
-                                    muxer.start()
-                                    muxerStarted = true
-                                    while (preStartAudioQueue.isNotEmpty()) {
-                                        val queued = preStartAudioQueue.removeFirst()
-                                        writeAudioSample(
-                                            ByteBuffer.wrap(queued.data),
-                                            queued.data.size,
-                                            queued.ptsUs,
-                                            queued.flags,
-                                        )
-                                    }
-                                }
-                            }
-                            outIdx >= 0 -> {
-                                val isConfig = (encInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0
-                                if (!isConfig && encInfo.size > 0) {
-                                    val outBuf = encoder.getOutputBuffer(outIdx)!!
-                                    outBuf.position(encInfo.offset)
-                                    outBuf.limit(encInfo.offset + encInfo.size)
-                                    if (muxerStarted) {
-                                        writeAudioSample(outBuf, encInfo.size, encInfo.presentationTimeUs, encInfo.flags)
-                                    } else {
-                                        val copy = ByteArray(encInfo.size)
-                                        outBuf.get(copy)
-                                        preStartAudioQueue.addLast(
-                                            QueuedAacFrame(copy, encInfo.presentationTimeUs, encInfo.flags)
-                                        )
-                                    }
-                                }
-                                encoder.releaseOutputBuffer(outIdx, false)
-                                if ((encInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
-                                    audioDone = true
-                                }
-                            }
-                            else -> break
+                    val inIdx = encoder.dequeueInputBuffer(0L)
+                    if (inIdx < 0) break
+                    madeProgress = true
+
+                    if (pcmDone) {
+                        encoder.queueInputBuffer(
+                            inIdx,
+                            0,
+                            0,
+                            (samplesEncoded * 1_000_000L) / workingSampleRate,
+                            MediaCodec.BUFFER_FLAG_END_OF_STREAM,
+                        )
+                        eosQueued = true
+                    } else {
+                        val chunk = currentChunk!!
+                        val inBuf = encoder.getInputBuffer(inIdx)!!
+                        inBuf.clear()
+                        val remaining = chunk.size - chunkOffset
+                        val toCopy = min(inBuf.capacity(), remaining)
+                        inBuf.put(chunk, chunkOffset, toCopy)
+                        val ptsUs = (samplesEncoded * 1_000_000L) / workingSampleRate
+                        encoder.queueInputBuffer(inIdx, 0, toCopy, ptsUs, 0)
+                        samplesEncoded += (toCopy shr 1)
+                        chunkOffset += toCopy
+                        if (chunkOffset >= chunk.size) {
+                            currentChunk = null
+                            chunkOffset = 0
                         }
+                        if (estimatedTotalSamples > 0L && samplesEncoded - lastProgressSamples >= workingSampleRate / 2) {
+                            lastProgressSamples = samplesEncoded
+                            onProgress((samplesEncoded.toFloat() / estimatedTotalSamples.toFloat()).coerceIn(0.02f, 0.97f))
+                        }
+                    }
+                }
+
+                // 2. Rút toàn bộ gói AAC đã mã hóa; chỉ chờ 500µs khi thực sự đang đợi encoder (không phải đợi producer)
+                val waitingOnlyForProducer = !pcmDone && currentChunk == null
+                while (!audioDone) {
+                    val timeoutUs = if (madeProgress || waitingOnlyForProducer) 0L else 500L
+                    val outIdx = encoder.dequeueOutputBuffer(encInfo, timeoutUs)
+                    when {
+                        outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
+                            madeProgress = true
+                            if (!muxerStarted) {
+                                muxAudioTrack = muxer.addTrack(encoder.outputFormat)
+                                muxer.start()
+                                muxerStarted = true
+                                while (preStartAudioQueue.isNotEmpty()) {
+                                    val queued = preStartAudioQueue.removeFirst()
+                                    writeAudioSample(
+                                        ByteBuffer.wrap(queued.data),
+                                        queued.data.size,
+                                        queued.ptsUs,
+                                        queued.flags,
+                                    )
+                                }
+                            }
+                        }
+                        outIdx >= 0 -> {
+                            madeProgress = true
+                            val isConfig = (encInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0
+                            if (!isConfig && encInfo.size > 0) {
+                                val outBuf = encoder.getOutputBuffer(outIdx)!!
+                                outBuf.position(encInfo.offset)
+                                outBuf.limit(encInfo.offset + encInfo.size)
+                                if (muxerStarted) {
+                                    writeAudioSample(outBuf, encInfo.size, encInfo.presentationTimeUs, encInfo.flags)
+                                } else {
+                                    val copy = ByteArray(encInfo.size)
+                                    outBuf.get(copy)
+                                    preStartAudioQueue.addLast(
+                                        QueuedAacFrame(copy, encInfo.presentationTimeUs, encInfo.flags)
+                                    )
+                                }
+                            }
+                            encoder.releaseOutputBuffer(outIdx, false)
+                            if ((encInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
+                                audioDone = true
+                            }
+                        }
+                        else -> break
+                    }
+                }
+
+                // 3. Nếu encoder rảnh và chỉ đang chờ khối PCM kế tiếp từ Producer -> suspend gọn không tốn CPU
+                if (!madeProgress && waitingOnlyForProducer && !audioDone) {
+                    val received = pcmChannel.receiveCatching()
+                    if (received.isSuccess) {
+                        currentChunk = received.getOrNull()
+                        chunkOffset = 0
+                    } else {
+                        received.exceptionOrNull()?.let { throw it }
+                        pcmDone = true
                     }
                 }
             }
@@ -688,8 +851,15 @@ class AndroidNativeMediaMuxer : MediaMuxer {
         }
     }
 
-    private fun probeWavSampleCountAtRate(file: File, targetSampleRate: Int): Int {
-        if (!file.exists() || file.length() <= 44L) return 0
+    private data class WavHeaderInfo(
+        val channels: Int,
+        val sampleRate: Int,
+        val bitsPerSample: Int,
+        val srcFrames: Int,
+    )
+
+    private fun readWavHeaderInfo(file: File): WavHeaderInfo? {
+        if (!file.exists() || file.length() <= 44L) return null
         return runCatching {
             val header = ByteArray(min(file.length(), 2048L).toInt())
             FileInputStream(file).use { it.read(header) }
@@ -697,7 +867,7 @@ class AndroidNativeMediaMuxer : MediaMuxer {
             if (header[0] != 'R'.code.toByte() || header[1] != 'I'.code.toByte() ||
                 header[2] != 'F'.code.toByte() || header[3] != 'F'.code.toByte()
             ) {
-                return 0
+                return null
             }
             var channels = 1
             var sampleRate = 22050
@@ -720,14 +890,23 @@ class AndroidNativeMediaMuxer : MediaMuxer {
                 pos = payloadStart + chunkSize + (chunkSize and 1)
             }
             val bytesPerFrame = channels * (bitsPerSample / 8).coerceAtLeast(1)
-            if (dataSize <= 0 || bytesPerFrame <= 0) return 0
-            val srcFrames = dataSize / bytesPerFrame
-            if (sampleRate == targetSampleRate) {
-                srcFrames
-            } else {
-                max(1, ((srcFrames.toDouble() * targetSampleRate.toDouble()) / sampleRate.toDouble()).roundToInt())
-            }
-        }.getOrDefault(0)
+            if (dataSize <= 0 || bytesPerFrame <= 0) return null
+            WavHeaderInfo(
+                channels = channels,
+                sampleRate = sampleRate,
+                bitsPerSample = bitsPerSample,
+                srcFrames = dataSize / bytesPerFrame,
+            )
+        }.getOrNull()
+    }
+
+    private fun probeWavSampleCountAtRate(file: File, targetSampleRate: Int): Int {
+        val info = readWavHeaderInfo(file) ?: return 0
+        return if (info.sampleRate == targetSampleRate) {
+            info.srcFrames
+        } else {
+            max(1, ((info.srcFrames.toDouble() * targetSampleRate.toDouble()) / info.sampleRate.toDouble()).roundToInt())
+        }
     }
 
     private fun readWavToMonoResampled(file: File, targetSampleRate: Int): ShortArray {
@@ -807,31 +986,23 @@ class AndroidNativeMediaMuxer : MediaMuxer {
             return mono
         }
 
-        val ratio = sampleRate.toDouble() / targetSampleRate.toDouble()
-        val outLen = max(1, (mono.size / ratio).roundToInt())
+        // Lấy mẫu lại tuyến tính bằng số nguyên cố định (fixed-point 16-bit vị trí, 14-bit nội suy):
+        // nhanh gấp nhiều lần so với tính số thực Double + roundToInt() trên CPU ARM.
+        val outLen = max(1, ((mono.size.toLong() * targetSampleRate.toLong()) / sampleRate.toLong()).toInt())
+        val stepFp = (sampleRate.toLong() shl 16) / targetSampleRate.toLong()
         val resampled = ShortArray(outLen)
         val lastIdx = mono.size - 1
+        var posFp = 0L
         for (i in 0 until outLen) {
-            val srcPos = i * ratio
-            val idx0 = srcPos.toInt().coerceIn(0, lastIdx)
-            val idx1 = min(idx0 + 1, lastIdx)
-            val frac = srcPos - idx0
-            val sample = mono[idx0] * (1.0 - frac) + mono[idx1] * frac
-            resampled[i] = sample.roundToInt().coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort()
+            val idx0 = (posFp ushr 16).toInt().coerceAtMost(lastIdx)
+            val idx1 = if (idx0 < lastIdx) idx0 + 1 else lastIdx
+            val frac14 = ((posFp ushr 2) and 0x3FFFL).toInt()
+            val s0 = mono[idx0].toInt()
+            val s1 = mono[idx1].toInt()
+            resampled[i] = (s0 + (((s1 - s0) * frac14) shr 14)).toShort()
+            posFp += stepFp
         }
         return resampled
-    }
-
-    private fun downmixStereoToMonoBytes(stereo: ByteArray, frames: Int, outMonoBytes: ByteArray) {
-        for (i in 0 until frames) {
-            val sIdx = i shl 2
-            val left = (stereo[sIdx + 1].toInt() shl 8) or (stereo[sIdx].toInt() and 0xFF)
-            val right = (stereo[sIdx + 3].toInt() shl 8) or (stereo[sIdx + 2].toInt() and 0xFF)
-            val mono = (left + right) shr 1
-            val oIdx = i shl 1
-            outMonoBytes[oIdx] = (mono and 0xFF).toByte()
-            outMonoBytes[oIdx + 1] = ((mono shr 8) and 0xFF).toByte()
-        }
     }
 
     private fun pcmBytesToMonoResampledContinuous(
@@ -866,7 +1037,7 @@ class AndroidNativeMediaMuxer : MediaMuxer {
 
         val step = srcSampleRate.toDouble() / targetSampleRate.toDouble()
         val exactOut = (frameCount.toDouble() - initialFracOffset) / step
-        val outLen = max(0, kotlin.math.ceil(exactOut).toInt())
+        val outLen = max(0, ceil(exactOut).toInt())
         if (outLen == 0) return ShortArray(0) to (initialFracOffset - frameCount)
 
         val resampled = ShortArray(outLen)
@@ -876,29 +1047,19 @@ class AndroidNativeMediaMuxer : MediaMuxer {
             val idx0 = srcPos.toInt().coerceIn(0, lastIdx)
             val idx1 = min(idx0 + 1, lastIdx)
             val frac = (srcPos - idx0).coerceIn(0.0, 1.0)
-            val sample = mono[idx0] * (1.0 - frac) + mono[idx1] * frac
-            resampled[i] = sample.roundToInt().coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort()
+            val sample = mono[idx0] + (mono[idx1] - mono[idx0]) * frac
+            resampled[i] = sample.toInt().coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort()
             srcPos += step
         }
         val nextOffset = srcPos - frameCount.toDouble()
         return resampled to nextOffset
     }
 
-    private fun writeShortsLittleEndian(out: BufferedOutputStream, shorts: ShortArray, buf: ByteArray) {
-        val needed = shorts.size * 2
-        for (i in shorts.indices) {
-            val v = shorts[i].toInt()
-            val bIdx = i shl 1
-            buf[bIdx] = (v and 0xFF).toByte()
-            buf[bIdx + 1] = ((v shr 8) and 0xFF).toByte()
-        }
-        out.write(buf, 0, needed)
-    }
-
     companion object {
         const val DEFAULT_SAMPLE_RATE = 44100
         const val TARGET_AAC_BITRATE = 128_000
-        private const val IO_BUFFER_BYTES = 262_144
+        private const val STREAM_CHUNK_SAMPLES = 16_384
+        private const val PCM_CHANNEL_CAPACITY = 8
         private val SUPPORTED_AAC_SAMPLE_RATES = setOf(22050, 24000, 32000, 44100, 48000)
     }
 }
