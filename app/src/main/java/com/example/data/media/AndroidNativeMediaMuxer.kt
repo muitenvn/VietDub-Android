@@ -88,33 +88,59 @@ class AndroidNativeMediaMuxer : MediaMuxer {
             }
         }
 
-        // Chỉ đọc header WAV (~44 byte) để xếp lịch timeline trước khi chạy luồng song song
-        val scheduled = ArrayList<ScheduledSegment>(segments.size)
-        var previousEndSample = 0L
-        val sortedSegments = segments.sortedBy { it.startMs }
-        for (seg in sortedSegments) {
-            currentCoroutineContext().ensureActive()
-            val file = File(seg.audioFilePath)
-            val estSamples = probeWavSampleCountAtRate(file, workingSampleRate)
-            if (estSamples > 0) {
-                val desiredStart = (seg.startMs.coerceAtLeast(0L) * workingSampleRate) / 1000L
-                val actualStart = max(desiredStart, previousEndSample)
-                scheduled.add(ScheduledSegment(file, actualStart, estSamples))
-                previousEndSample = actualStart + estSamples
-            }
-        }
-
+        // Xếp lịch timeline chặt chẽ:
+        // 1. Khi 2 câu cắt/chồng nhau -> ưu tiên chọn 1 giọng, không bao giờ phát chồng 2 giọng lên nhau.
+        // 2. Giữ đúng mốc thời gian gốc của từng câu (không đẩy trễ dây chuyền về sau).
+        // 3. Nếu WAV dài hơn khung trống trước câu tiếp theo hoặc cuối video -> nén nhịp giữ tông giọng (SOLA) không giới hạn tốc độ.
+        // 4. Tổng độ dài âm thanh đầu ra khóa khớp tuyệt đối với thời lượng video gốc (không chạy quá hết video).
         val videoDurationSamples = if (probe.durationUs > 0L) {
             (probe.durationUs * workingSampleRate) / 1_000_000L
         } else {
             0L
         }
-        val minTargetSamples = max(videoDurationSamples, previousEndSample + workingSampleRate / 4)
-            .coerceAtLeast(workingSampleRate.toLong())
-        val maxSafetySamples = if (probe.durationUs > 0L) {
-            minTargetSamples + workingSampleRate.toLong() * 15L
+
+        val validInputs = ArrayList<TimelineInput>(segments.size)
+        for (seg in segments) {
+            currentCoroutineContext().ensureActive()
+            val file = File(seg.audioFilePath)
+            val estSamples = probeWavSampleCountAtRate(file, workingSampleRate)
+            if (estSamples > 0) {
+                validInputs.add(
+                    TimelineInput(
+                        cueIndex = seg.cueIndex,
+                        startMs = seg.startMs,
+                        endMs = seg.endMs,
+                        audioFilePath = seg.audioFilePath,
+                        estimatedSamples = estSamples,
+                    )
+                )
+            }
+        }
+
+        val planned = planNonOverlappingTimeline(
+            inputs = validInputs,
+            workingSampleRate = workingSampleRate,
+            videoDurationSamples = videoDurationSamples,
+        )
+        val scheduled = planned.map { slot ->
+            ScheduledSegment(
+                file = File(slot.audioFilePath),
+                startSample = slot.startSample,
+                maxSlotSamples = slot.maxSlotSamples,
+                expectedOutputSamples = slot.expectedOutputSamples,
+            )
+        }
+
+        val lastScheduledEnd = scheduled.lastOrNull()?.endSample ?: 0L
+        val targetTotalSamples = if (videoDurationSamples > 0L) {
+            videoDurationSamples
         } else {
-            Long.MAX_VALUE
+            max(lastScheduledEnd + workingSampleRate / 8, workingSampleRate.toLong())
+        }
+        val maxSafetySamples = if (videoDurationSamples > 0L) {
+            videoDurationSamples
+        } else {
+            targetTotalSamples
         }
 
         val pcmChannel = Channel<ByteArray>(capacity = PCM_CHANNEL_CAPACITY)
@@ -128,7 +154,7 @@ class AndroidNativeMediaMuxer : MediaMuxer {
                             videoPath = videoPath,
                             audioTrackIndex = if (hasOrigAudio) probe.audioTrackIndex else -1,
                             workingSampleRate = workingSampleRate,
-                            minTargetSamples = minTargetSamples,
+                            minTargetSamples = targetTotalSamples,
                             maxSafetySamples = maxSafetySamples,
                             scheduled = scheduled,
                             originalVolumeDucked = safeOrigVolume,
@@ -149,7 +175,7 @@ class AndroidNativeMediaMuxer : MediaMuxer {
                         videoPath = videoPath,
                         videoTrackIndex = probe.videoTrackIndex,
                         workingSampleRate = workingSampleRate,
-                        estimatedTotalSamples = minTargetSamples,
+                        estimatedTotalSamples = targetTotalSamples,
                         pcmChannel = pcmChannel,
                         outputPath = outFile.absolutePath,
                         onProgress = onProgress,
@@ -183,9 +209,10 @@ class AndroidNativeMediaMuxer : MediaMuxer {
     private data class ScheduledSegment(
         val file: File,
         val startSample: Long,
-        val sampleCount: Int,
+        val maxSlotSamples: Int,
+        val expectedOutputSamples: Int,
     ) {
-        val endSample: Long get() = startSample + sampleCount
+        val endSample: Long get() = startSample + expectedOutputSamples
     }
 
     private data class QueuedAacFrame(
@@ -478,7 +505,7 @@ class AndroidNativeMediaMuxer : MediaMuxer {
                     0
                 }
 
-                val count: Int = if (decRead > 0) {
+                val rawCount: Int = if (decRead > 0) {
                     if (decRead < chunkSize && cursor + decRead < minTargetSamples) {
                         val targetEnd = min(chunkSize.toLong(), minTargetSamples - cursor).toInt()
                         origShorts.fill(0, decRead, targetEnd)
@@ -492,7 +519,8 @@ class AndroidNativeMediaMuxer : MediaMuxer {
                     origShorts.fill(0, 0, remaining)
                     remaining
                 }
-
+                // Khóa cứng không vượt quá maxSafetySamples (đúng thời lượng video gốc)
+                val count = min(rawCount.toLong(), maxSafetySamples - cursor).toInt()
                 if (count <= 0) break
 
                 val windowStart = cursor - releaseSamples
@@ -524,7 +552,6 @@ class AndroidNativeMediaMuxer : MediaMuxer {
                             outBytes[bIdx + 1] = ((s shr 8) and 0xFF).toByte()
                         }
                     }
-                    // Nếu decRead == 0, outBytes đã sẵn toàn 0 (im lặng) -> không cần vòng lặp!
                 } else {
                     duckFactors.fill(1.0f, 0, count)
                     dubSums.fill(0f, 0, count)
@@ -533,7 +560,15 @@ class AndroidNativeMediaMuxer : MediaMuxer {
                         val segIdx = activeIndices[k]
                         val sched = scheduled[segIdx]
                         val segSamples = activeCache.getOrPut(segIdx) {
-                            readWavToMonoResampled(sched.file, workingSampleRate)
+                            val resampled = readWavToMonoResampled(sched.file, workingSampleRate)
+                            if (resampled.isEmpty() || sched.maxSlotSamples <= 0) {
+                                ShortArray(0)
+                            } else if (resampled.size > sched.maxSlotSamples) {
+                                // Nén nhịp giữ tông giọng (SOLA) không giới hạn tốc độ để vừa khít khung, không đè câu sau và không lố video
+                                timeScaleMonoPcmSola(resampled, sched.maxSlotSamples, workingSampleRate)
+                            } else {
+                                applyEdgeFade(resampled, workingSampleRate)
+                            }
                         }
                         if (segSamples.isEmpty()) continue
                         val actualEnd = sched.startSample + segSamples.size
@@ -552,7 +587,7 @@ class AndroidNativeMediaMuxer : MediaMuxer {
                             }
                         }
 
-                        // 2. Vùng đang đọc lồng tiếng
+                        // 2. Vùng đang đọc lồng tiếng (chỉ phát đúng 1 giọng ưu tiên tại mọi thời điểm, không chồng giọng)
                         val segStartGlobal = max(cursor, sched.startSample)
                         val segEndGlobal = min(cursor + count, actualEnd)
                         if (segStartGlobal < segEndGlobal) {
@@ -560,7 +595,7 @@ class AndroidNativeMediaMuxer : MediaMuxer {
                             val iEnd = (segEndGlobal - cursor).toInt()
                             var segOffset = (segStartGlobal - sched.startSample).toInt()
                             for (i in iStart until iEnd) {
-                                dubSums[i] += segSamples[segOffset++].toFloat()
+                                dubSums[i] = segSamples[segOffset++].toFloat()
                                 if (originalVolumeDucked < duckFactors[i]) duckFactors[i] = originalVolumeDucked
                             }
                         }
@@ -1055,11 +1090,221 @@ class AndroidNativeMediaMuxer : MediaMuxer {
         return resampled to nextOffset
     }
 
+    internal data class TimelineInput(
+        val cueIndex: Int,
+        val startMs: Long,
+        val endMs: Long,
+        val audioFilePath: String,
+        val estimatedSamples: Int,
+    )
+
+    internal data class PlannedSlot(
+        val cueIndex: Int,
+        val audioFilePath: String,
+        val startSample: Long,
+        val maxSlotSamples: Int,
+        val expectedOutputSamples: Int,
+    ) {
+        val endSample: Long get() = startSample + expectedOutputSamples
+    }
+
     companion object {
         const val DEFAULT_SAMPLE_RATE = 44100
         const val TARGET_AAC_BITRATE = 128_000
         private const val STREAM_CHUNK_SAMPLES = 16_384
         private const val PCM_CHANNEL_CAPACITY = 8
+        private const val MIN_VOICE_GAP_MS = 20L
+        private const val SIMULTANEOUS_COLLISION_MS = 280L
+        private const val MIN_PLAYABLE_SLOT_MS = 160L
         private val SUPPORTED_AAC_SAMPLE_RATES = setOf(22050, 24000, 32000, 44100, 48000)
+
+        /**
+         * Lập lịch phát giọng lồng tiếng đảm bảo 3 bất biến tuyệt đối:
+         * 1. Khi 2 giọng cắt/chồng sát nhau (< 280ms) -> chọn 1 giọng ưu tiên (câu chính dài hơn), bỏ câu phụ đè lên.
+         * 2. Không bao giờ đẩy câu sau trễ dây chuyền — mọi câu bám đúng mốc thời gian gốc của video.
+         * 3. Mọi câu có `maxSlotSamples` <= khoảng trống tới câu kế tiếp (trừ 20ms) và <= `videoDurationSamples`
+         *    để bộ SOLA nén nhịp vừa khít, không chồng giọng và không bao giờ chạy quá hết video.
+         */
+        internal fun planNonOverlappingTimeline(
+            inputs: List<TimelineInput>,
+            workingSampleRate: Int,
+            videoDurationSamples: Long,
+        ): List<PlannedSlot> {
+            if (inputs.isEmpty() || workingSampleRate <= 0) return emptyList()
+
+            val minGapSamples = (MIN_VOICE_GAP_MS * workingSampleRate) / 1000L
+            val collisionSamples = (SIMULTANEOUS_COLLISION_MS * workingSampleRate) / 1000L
+            val minPlayableSamples = (MIN_PLAYABLE_SLOT_MS * workingSampleRate) / 1000L
+
+            // Sắp theo mốc bắt đầu tăng dần; nếu cùng mốc thì ưu tiên câu dài hơn (lời thoại chính)
+            val sorted = inputs
+                .filter { it.estimatedSamples > 0 }
+                .sortedWith(
+                    compareBy<TimelineInput> { it.startMs.coerceAtLeast(0L) }
+                        .thenByDescending { (it.endMs - it.startMs).coerceAtLeast(0L) }
+                        .thenBy { it.cueIndex }
+                )
+
+            // Bước 1: Giải quyết va chạm đồng thời — ưu tiên 1 giọng, không cho 2 giọng cắt chồng lên nhau
+            val prioritySelected = ArrayList<Pair<TimelineInput, Long>>(sorted.size)
+            for (item in sorted) {
+                val desiredStart = (item.startMs.coerceAtLeast(0L) * workingSampleRate) / 1000L
+                if (videoDurationSamples > 0L && desiredStart + minPlayableSamples > videoDurationSamples) {
+                    // Câu bắt đầu sát hoặc quá cuối video -> bỏ qua để âm thanh không chạy lố video
+                    continue
+                }
+
+                val prevPair = prioritySelected.lastOrNull()
+                if (prevPair != null) {
+                    val (prevItem, prevStart) = prevPair
+                    if (desiredStart - prevStart < collisionSamples) {
+                        // Hai giọng nói bắt đầu cắt trực diện vào nhau -> chọn duy nhất 1 giọng ưu tiên
+                        val prevCueDur = (prevItem.endMs - prevItem.startMs).coerceAtLeast(0L)
+                        val curCueDur = (item.endMs - item.startMs).coerceAtLeast(0L)
+                        if (curCueDur > prevCueDur + 400L && desiredStart - prevStart < collisionSamples / 2) {
+                            prioritySelected[prioritySelected.lastIndex] = item to desiredStart
+                        }
+                        continue
+                    }
+                }
+                prioritySelected.add(item to desiredStart)
+            }
+
+            // Bước 2: Gán giới hạn cửa sổ nghiêm ngặt cho từng câu đã chọn
+            val result = ArrayList<PlannedSlot>(prioritySelected.size)
+            for (i in prioritySelected.indices) {
+                val (item, startSample) = prioritySelected[i]
+                val nextStart = prioritySelected.getOrNull(i + 1)?.second
+                val limitByNext = if (nextStart != null) nextStart - minGapSamples else Long.MAX_VALUE
+                val limitByVideo = if (videoDurationSamples > 0L) videoDurationSamples else Long.MAX_VALUE
+                val hardEnd = min(limitByNext, limitByVideo)
+                val maxSlot = (hardEnd - startSample).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+                if (maxSlot < minPlayableSamples) continue
+
+                val expectedOut = min(item.estimatedSamples, maxSlot)
+                result.add(
+                    PlannedSlot(
+                        cueIndex = item.cueIndex,
+                        audioFilePath = item.audioFilePath,
+                        startSample = startSample,
+                        maxSlotSamples = maxSlot,
+                        expectedOutputSamples = expectedOut,
+                    )
+                )
+            }
+            return result
+        }
+
+        /**
+         * Nén thời lượng PCM mono 16-bit bằng thuật toán SOLA (Synchronized Overlap-Add) không giới hạn tốc độ tối đa:
+         * - Rút ngắn độ dài từ `input.size` về đúng `targetSamples` trong < 1ms.
+         * - Giữ nguyên tông giọng tự nhiên (không bị méo giọng sóc chuột như tăng tần số đơn thuần).
+         * - Tự vuốt mượt đầu/cuối 6–8ms tránh tiếng tách (click/pop).
+         */
+        internal fun timeScaleMonoPcmSola(
+            input: ShortArray,
+            targetSamples: Int,
+            sampleRate: Int,
+        ): ShortArray {
+            if (targetSamples <= 0 || input.isEmpty()) return ShortArray(0)
+            if (input.size <= targetSamples) return applyEdgeFade(input.copyOf(), sampleRate)
+
+            val win = (sampleRate * 22 / 1000).coerceIn(256, 1024)
+            val ov = (win / 3).coerceAtLeast(64)
+            val hopOut = (win - ov).coerceAtLeast(64)
+
+            if (input.size <= win || targetSamples <= win) {
+                val out = ShortArray(targetSamples)
+                val lastIn = input.size - 1
+                val ratio = input.size.toDouble() / targetSamples.toDouble()
+                for (i in 0 until targetSamples) {
+                    val pos = i * ratio
+                    val idx0 = pos.toInt().coerceIn(0, lastIn)
+                    val idx1 = min(idx0 + 1, lastIn)
+                    val frac = pos - idx0
+                    val v = input[idx0] + (input[idx1] - input[idx0]) * frac
+                    out[i] = v.roundToInt().coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort()
+                }
+                return applyEdgeFade(out, sampleRate)
+            }
+
+            val out = ShortArray(targetSamples)
+            val initCopy = min(win, min(input.size, targetSamples))
+            System.arraycopy(input, 0, out, 0, initCopy)
+
+            val speed = input.size.toDouble() / targetSamples.toDouble()
+            val searchRadius = (ov / 3).coerceIn(16, 96)
+            var outPos = hopOut
+
+            while (outPos < targetSamples) {
+                val idealIn = (outPos.toDouble() * speed).roundToInt().coerceIn(0, input.size - 1)
+                val availOv = min(ov, min(targetSamples - outPos, input.size - idealIn))
+
+                // Tìm độ lệch nhỏ quanh idealIn để khớp pha sóng âm ở vùng chuyển tiếp -> giọng mượt, không rè
+                var bestIn = idealIn
+                if (availOv >= 32) {
+                    val minCandidate = max(0, idealIn - searchRadius)
+                    val maxCandidate = min(input.size - availOv, idealIn + searchRadius)
+                    var bestScore = Long.MIN_VALUE
+                    val cmpStep = max(1, availOv / 24)
+                    var cand = minCandidate
+                    while (cand <= maxCandidate) {
+                        var score = 0L
+                        var j = 0
+                        while (j < availOv) {
+                            score += out[outPos + j].toLong() * input[cand + j].toLong()
+                            j += cmpStep
+                        }
+                        if (score > bestScore) {
+                            bestScore = score
+                            bestIn = cand
+                        }
+                        cand += 2
+                    }
+                }
+
+                // Trộn mờ (crossfade) vùng chồng lấp ov
+                val crossLen = min(ov, min(targetSamples - outPos, input.size - bestIn))
+                if (crossLen > 0) {
+                    val invCross = 1f / crossLen.toFloat()
+                    for (j in 0 until crossLen) {
+                        val alpha = j * invCross
+                        val blended = out[outPos + j] * (1f - alpha) + input[bestIn + j] * alpha
+                        out[outPos + j] = blended.roundToInt()
+                            .coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
+                            .toShort()
+                    }
+                }
+
+                // Chép phần thân không chồng lấp của cửa sổ hiện tại
+                val bodyStart = crossLen
+                val bodyMaxOut = targetSamples - (outPos + bodyStart)
+                val bodyMaxIn = input.size - (bestIn + bodyStart)
+                val bodyLen = min(win - bodyStart, min(bodyMaxOut, bodyMaxIn))
+                if (bodyLen > 0) {
+                    System.arraycopy(input, bestIn + bodyStart, out, outPos + bodyStart, bodyLen)
+                }
+
+                outPos += hopOut
+            }
+
+            return applyEdgeFade(out, sampleRate)
+        }
+
+        internal fun applyEdgeFade(samples: ShortArray, sampleRate: Int): ShortArray {
+            if (samples.size < 16 || sampleRate <= 0) return samples
+            val fadeInLen = min(samples.size / 4, (sampleRate * 6) / 1000)
+            val fadeOutLen = min(samples.size / 4, (sampleRate * 8) / 1000)
+            for (i in 0 until fadeInLen) {
+                val gain = i.toFloat() / fadeInLen.toFloat()
+                samples[i] = (samples[i] * gain).roundToInt().toShort()
+            }
+            val startOut = samples.size - fadeOutLen
+            for (i in 0 until fadeOutLen) {
+                val gain = (fadeOutLen - i).toFloat() / fadeOutLen.toFloat()
+                samples[startOut + i] = (samples[startOut + i] * gain).roundToInt().toShort()
+            }
+            return samples
+        }
     }
 }

@@ -37,10 +37,12 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
+import com.example.domain.model.DubbingOutputMode
 import com.example.domain.model.OnlineDictionaryPack
 import com.example.domain.model.SrtExportMode
 import com.example.domain.model.SupportedLanguages
 import com.example.domain.model.TranslationMode
+import com.example.ui.components.AppUpdateSettingsCard
 import com.example.ui.components.ExternalDictionaryCard
 import com.example.ui.components.SectionHeader
 import com.example.ui.components.StatusPill
@@ -66,6 +68,7 @@ import com.example.ui.theme.VietDubWarning
 fun SettingsScreen(
     uiState: VietDubUiState,
     onSetDefaultExportMode: (SrtExportMode) -> Unit,
+    onSetDefaultDubbingOutputMode: (DubbingOutputMode) -> Unit,
     onSetPreferYoutubeDlForYouTube: (Boolean) -> Unit,
     onSetTranslationMode: (TranslationMode) -> Unit,
     onToggleTranslationEngine: (engineId: String, enabled: Boolean) -> Unit,
@@ -80,6 +83,9 @@ fun SettingsScreen(
     onImportDictionaryText: (rawText: String, append: Boolean) -> Unit,
     onClearDictionary: () -> Unit,
     onTogglePreviewVoice: () -> Unit,
+    onSetAutoCheckUpdates: (Boolean) -> Unit,
+    onCheckForUpdatesNow: () -> Unit,
+    onOpenAvailableUpdate: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val scrollState = rememberScrollState()
@@ -110,6 +116,14 @@ fun SettingsScreen(
                     color = VietDubTextSecondary,
                 )
             }
+
+            AppUpdateSettingsCard(
+                updateState = uiState.appUpdate,
+                autoCheckEnabled = uiState.settings.autoCheckUpdates,
+                onSetAutoCheckEnabled = onSetAutoCheckUpdates,
+                onCheckNow = onCheckForUpdatesNow,
+                onOpenAvailableUpdate = onOpenAvailableUpdate,
+            )
 
             // NHÓM 1: MIỄN PHÍ · DÙNG NGAY
             Row(
@@ -236,6 +250,29 @@ fun SettingsScreen(
                     )
                 }
 
+                // Chế độ lồng tiếng mặc định (Xem ngay / Xuất MP4)
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = "Chế độ lồng tiếng mặc định",
+                        style = MaterialTheme.typography.titleSmall,
+                        color = VietDubTextPrimary,
+                    )
+                    TonalSegmentedRow(
+                        options = listOf(
+                            DubbingOutputMode.LIVE_PREVIEW.name to DubbingOutputMode.LIVE_PREVIEW.label,
+                            DubbingOutputMode.EXPORT_MP4.name to DubbingOutputMode.EXPORT_MP4.label,
+                        ),
+                        selectedKey = uiState.settings.defaultDubbingOutputMode.name,
+                        onSelect = { key -> onSetDefaultDubbingOutputMode(DubbingOutputMode.valueOf(key)) },
+                        testTagPrefix = "settings_dubbing_mode",
+                    )
+                    Text(
+                        text = uiState.settings.defaultDubbingOutputMode.shortHint,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = VietDubTextSecondary,
+                    )
+                }
+
                 // Giọng đọc hệ thống Android TTS
                 Row(
                     modifier = Modifier
@@ -259,7 +296,7 @@ fun SettingsScreen(
                         )
                         val count = uiState.availableVoices.count { it.isAvailableNow }
                         Text(
-                            text = "Sẵn sàng $count giọng miễn phí (đa nhân vật offline + Google trực tuyến).",
+                            text = "Sẵn sàng $count giọng Neural trực tuyến (Hoài My · Nam Minh · Google Dịch chỉnh tốc độ, không dùng giọng hệ thống).",
                             style = MaterialTheme.typography.bodySmall,
                             color = VietDubCyan,
                         )

@@ -25,6 +25,7 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.Movie
+import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Subtitles
 import androidx.compose.material.icons.filled.VideoFile
@@ -55,12 +56,14 @@ import coil.compose.AsyncImage
 import com.example.R
 import com.example.data.subtitle.SrtVttParser
 import com.example.domain.model.CharacterRole
+import com.example.domain.model.DubbingOutputMode
 import com.example.domain.model.ResultDisplayMode
 import com.example.domain.model.SrtExportMode
 import com.example.domain.model.SubtitleCue
 import com.example.domain.model.VideoMetadata
 import com.example.domain.model.VoiceOption
 import com.example.ui.components.CharacterCastCard
+import com.example.ui.components.LiveDubPlayerPanel
 import com.example.ui.components.SpeakerAssignChip
 import com.example.ui.components.StatusPill
 import com.example.ui.components.TonalFlatCard
@@ -100,7 +103,8 @@ fun ResultScreen(
     onRemoveCharacter: (String) -> Unit,
     onSelectCharacterVoice: (roleId: String, voiceId: String) -> Unit,
     onCycleCueSpeaker: (cueIndex: Int) -> Unit,
-    onAutoSplitTwoRoles: () -> Unit,
+    onAutoSplitRoles: () -> Unit,
+    onUnifySingleRole: () -> Unit,
     onPreviewVoice: (VoiceOption) -> Unit,
     onOriginalVolumeChange: (Float) -> Unit,
     onDubbedVolumeChange: (Float) -> Unit,
@@ -109,6 +113,14 @@ fun ResultScreen(
     onAutoFitSpeechSpeedChange: (Boolean) -> Unit,
     onPickLocalVideo: () -> Unit,
     onClearLocalVideo: () -> Unit,
+    onDubbingOutputModeChange: (DubbingOutputMode) -> Unit,
+    onStartLiveDub: (forceRegenerateAudio: Boolean) -> Unit,
+    onLiveAutoPauseChange: (Boolean) -> Unit,
+    onLiveSkipAmbientChange: (Boolean) -> Unit,
+    onCancelLiveDubPrep: () -> Unit,
+    onCloseLiveDub: () -> Unit,
+    onSwitchLiveToExportMp4: () -> Unit,
+    onLivePlaybackError: (String?) -> Unit,
     onStartDubbingMp4: () -> Unit,
     onCancelDubbingMp4: () -> Unit,
     onGoToHome: () -> Unit,
@@ -220,11 +232,12 @@ fun ResultScreen(
                         onRemoveCharacter = onRemoveCharacter,
                         onSelectCharacterVoice = onSelectCharacterVoice,
                         onPreviewVoice = onPreviewVoice,
-                        onAutoSplitTwoRoles = onAutoSplitTwoRoles,
+                        onAutoSplitRoles = onAutoSplitRoles,
+                        onUnifySingleRole = onUnifySingleRole,
                     )
                 }
 
-                // Khối xuất video lồng tiếng (.mp4) trực tiếp trên máy
+                // Khối phát lồng tiếng trực tiếp (Xem ngay) hoặc xuất video lồng tiếng (.mp4)
                 item(key = "dubbing_mp4_card") {
                     DubbingMp4Card(
                         result = result,
@@ -235,6 +248,14 @@ fun ResultScreen(
                         onAutoFitSpeechSpeedChange = onAutoFitSpeechSpeedChange,
                         onPickLocalVideo = onPickLocalVideo,
                         onClearLocalVideo = onClearLocalVideo,
+                        onDubbingOutputModeChange = onDubbingOutputModeChange,
+                        onStartLiveDub = onStartLiveDub,
+                        onLiveAutoPauseChange = onLiveAutoPauseChange,
+                        onLiveSkipAmbientChange = onLiveSkipAmbientChange,
+                        onCancelLiveDubPrep = onCancelLiveDubPrep,
+                        onCloseLiveDub = onCloseLiveDub,
+                        onSwitchLiveToExportMp4 = onSwitchLiveToExportMp4,
+                        onLivePlaybackError = onLivePlaybackError,
                         onStartDubbingMp4 = onStartDubbingMp4,
                         onCancelDubbingMp4 = onCancelDubbingMp4,
                     )
@@ -529,9 +550,19 @@ private fun DubbingMp4Card(
     onAutoFitSpeechSpeedChange: (Boolean) -> Unit,
     onPickLocalVideo: () -> Unit,
     onClearLocalVideo: () -> Unit,
+    onDubbingOutputModeChange: (DubbingOutputMode) -> Unit,
+    onStartLiveDub: (forceRegenerateAudio: Boolean) -> Unit,
+    onLiveAutoPauseChange: (Boolean) -> Unit,
+    onLiveSkipAmbientChange: (Boolean) -> Unit,
+    onCancelLiveDubPrep: () -> Unit,
+    onCloseLiveDub: () -> Unit,
+    onSwitchLiveToExportMp4: () -> Unit,
+    onLivePlaybackError: (String?) -> Unit,
     onStartDubbingMp4: () -> Unit,
     onCancelDubbingMp4: () -> Unit,
 ) {
+    val isLiveMode = result.dubbingOutputMode == DubbingOutputMode.LIVE_PREVIEW
+
     TonalFlatCard(
         containerColor = VietDubSurface,
         borderColor = VietDubBorderActive,
@@ -542,20 +573,30 @@ private fun DubbingMp4Card(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text(
-                text = "Xuất video lồng tiếng (.mp4)",
+                text = "Lồng tiếng video",
                 style = MaterialTheme.typography.titleMedium,
                 color = VietDubTextPrimary,
                 modifier = Modifier.weight(1f),
             )
             StatusPill(
-                text = "Trực tiếp trên máy",
+                text = if (isLiveMode) "Không chờ ghép" else "Trực tiếp trên máy",
                 containerColor = VietDubSelected,
-                contentColor = VietDubCyan,
+                contentColor = if (isLiveMode) VietDubAccent else VietDubCyan,
             )
         }
 
+        TonalSegmentedRow(
+            options = listOf(
+                DubbingOutputMode.LIVE_PREVIEW.name to DubbingOutputMode.LIVE_PREVIEW.label,
+                DubbingOutputMode.EXPORT_MP4.name to DubbingOutputMode.EXPORT_MP4.label,
+            ),
+            selectedKey = result.dubbingOutputMode.name,
+            onSelect = { key -> onDubbingOutputModeChange(DubbingOutputMode.valueOf(key)) },
+            testTagPrefix = "dubbing_output_mode",
+        )
+
         Text(
-            text = "Tạo giọng đọc tiếng Việt từng câu bằng Android TTS, tự giảm âm gốc khi đọc và bật lại 100% khi hết lời.",
+            text = result.dubbingOutputMode.shortHint,
             style = MaterialTheme.typography.bodySmall,
             color = VietDubTextSecondary,
         )
@@ -662,7 +703,7 @@ private fun DubbingMp4Card(
             )
         }
 
-        // Thanh chỉnh tốc độ giọng đọc nền (0.8x - 2.0x)
+        // Thanh chỉnh tốc độ giọng đọc nền (0.8x - 4.0x)
         Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -670,7 +711,7 @@ private fun DubbingMp4Card(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(
-                    text = "Tốc độ giọng đọc tối thiểu",
+                    text = "Tốc độ giọng đọc nền",
                     style = MaterialTheme.typography.bodySmall,
                     color = VietDubTextPrimary,
                 )
@@ -683,7 +724,7 @@ private fun DubbingMp4Card(
             Slider(
                 value = result.dubbedSpeechSpeed,
                 onValueChange = onDubbedSpeechSpeedChange,
-                valueRange = 0.8f..2.0f,
+                valueRange = 0.8f..4.0f,
                 enabled = !result.isDubbingMp4,
                 modifier = Modifier
                     .fillMaxWidth()
@@ -696,7 +737,7 @@ private fun DubbingMp4Card(
             )
         }
 
-        // Tự động tăng tốc từng câu để không bị trễ nhịp so với video gốc
+        // Tự động tăng tốc không giới hạn để khớp tuyệt đối mốc thời gian video gốc
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -714,12 +755,12 @@ private fun DubbingMp4Card(
                 verticalArrangement = Arrangement.spacedBy(2.dp),
             ) {
                 Text(
-                    text = "Tự tăng tốc khớp thời gian gốc",
+                    text = "Tự tăng tốc khớp mốc video (không giới hạn)",
                     style = MaterialTheme.typography.bodySmall,
                     color = VietDubTextPrimary,
                 )
                 Text(
-                    text = "Tự tăng tốc độ đọc (tối đa 2.0x) khi câu dịch dài hơn câu gốc để không bị trễ nhịp.",
+                    text = "Không giới hạn tốc độ tối đa — tự tăng tốc & nén nhịp giữ tông giọng để mọi câu khớp video, không chồng giọng và không chạy lố cuối video.",
                     style = MaterialTheme.typography.labelSmall,
                     color = VietDubTextSecondary,
                 )
@@ -808,102 +849,153 @@ private fun DubbingMp4Card(
             )
         }
 
-        // Thanh tiến trình khi đang ghép MP4
-        if (result.isDubbingMp4) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(10.dp))
-                    .background(VietDubSurface2)
-                    .border(1.dp, VietDubBorder, RoundedCornerShape(10.dp))
-                    .padding(12.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text(
-                        text = result.mp4StatusMessage.ifBlank { "Đang xử lý video lồng tiếng..." },
-                        style = MaterialTheme.typography.bodySmall,
-                        color = VietDubTextPrimary,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier
-                            .weight(1f)
-                            .padding(end = 8.dp),
-                    )
-                    Text(
-                        text = "${(result.mp4Progress.coerceIn(0f, 1f) * 100).roundToInt()}%",
-                        style = MaterialTheme.typography.labelMedium.copy(fontFamily = JetBrainsMonoFontFamily),
-                        color = VietDubCyan,
-                    )
-                }
-                LinearProgressIndicator(
-                    progress = { result.mp4Progress.coerceIn(0f, 1f) },
+        if (isLiveMode) {
+            if (result.liveDub.isActive) {
+                LiveDubPlayerPanel(
+                    liveDub = result.liveDub,
+                    cues = result.cues,
+                    displayMode = result.displayMode,
+                    originalAudioVolume = result.originalAudioVolume,
+                    dubbedAudioVolume = result.dubbedAudioVolume,
+                    duckingReleaseMs = result.duckingReleaseMs,
+                    onAutoPauseChange = onLiveAutoPauseChange,
+                    onSkipAmbientChange = onLiveSkipAmbientChange,
+                    onRegenerateAudio = { onStartLiveDub(true) },
+                    onCancelPreparation = onCancelLiveDubPrep,
+                    onClosePlayer = onCloseLiveDub,
+                    onSwitchToExportMp4 = onSwitchLiveToExportMp4,
+                    onPickLocalVideo = onPickLocalVideo,
+                    onPlaybackError = onLivePlaybackError,
+                )
+            } else {
+                Button(
+                    onClick = { onStartLiveDub(false) },
+                    enabled = result.canStartDubbingOrLive && !result.isDubbingMp4,
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(6.dp)
-                        .clip(RoundedCornerShape(3.dp)),
-                    color = VietDubAccent,
-                    trackColor = VietDubSurface,
-                )
-            }
-        }
-
-        // Nút Xuất MP4 & Nút Hủy
-        val canStartDubbing = !result.isDubbingMp4 &&
-            (result.hasSourceUrl || !result.selectedLocalVideoUri.isNullOrBlank())
-
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
-        ) {
-            Button(
-                onClick = onStartDubbingMp4,
-                enabled = canStartDubbing,
-                modifier = Modifier
-                    .weight(1f)
-                    .heightIn(min = 48.dp)
-                    .testTag("export_mp4_button"),
-                shape = RoundedCornerShape(12.dp),
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = VietDubAccent,
-                    contentColor = VietDubOnAccent,
-                    disabledContainerColor = VietDubSurface2,
-                    disabledContentColor = VietDubTextMuted,
-                ),
-            ) {
-                Icon(
-                    imageVector = Icons.Default.Movie,
-                    contentDescription = null,
-                    modifier = Modifier.size(18.dp),
-                )
-                Spacer(modifier = Modifier.width(6.dp))
-                Text(if (result.isDubbingMp4) "Đang xuất MP4..." else "Ghép & Xuất MP4")
-            }
-
-            if (result.isDubbingMp4) {
-                OutlinedButton(
-                    onClick = onCancelDubbingMp4,
-                    modifier = Modifier
                         .heightIn(min = 48.dp)
-                        .testTag("cancel_mp4_button"),
+                        .testTag("start_live_dub_button"),
                     shape = RoundedCornerShape(12.dp),
-                    border = BorderStroke(1.dp, VietDubDanger),
-                    colors = ButtonDefaults.outlinedButtonColors(
-                        containerColor = VietDubSurface2,
-                        contentColor = VietDubDanger,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = VietDubAccent,
+                        contentColor = VietDubOnAccent,
+                        disabledContainerColor = VietDubSurface2,
+                        disabledContentColor = VietDubTextMuted,
                     ),
                 ) {
                     Icon(
-                        imageVector = Icons.Default.Close,
+                        imageVector = Icons.Default.PlayArrow,
+                        contentDescription = null,
+                        modifier = Modifier.size(20.dp),
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("Phát lồng tiếng ngay")
+                }
+
+                Text(
+                    text = "Giọng Việt sẽ được tạo dần trong nền khi bạn xem. Nếu mạng chậm hoặc muốn lưu tệp xem ngoại tuyến, chuyển sang mục \"Xuất MP4\" phía trên bất kỳ lúc nào.",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = VietDubTextSecondary,
+                )
+            }
+        } else {
+            // Thanh tiến trình khi đang ghép MP4
+            if (result.isDubbingMp4) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(VietDubSurface2)
+                        .border(1.dp, VietDubBorder, RoundedCornerShape(10.dp))
+                        .padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = result.mp4StatusMessage.ifBlank { "Đang xử lý video lồng tiếng..." },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = VietDubTextPrimary,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier
+                                .weight(1f)
+                                .padding(end = 8.dp),
+                        )
+                        Text(
+                            text = "${(result.mp4Progress.coerceIn(0f, 1f) * 100).roundToInt()}%",
+                            style = MaterialTheme.typography.labelMedium.copy(fontFamily = JetBrainsMonoFontFamily),
+                            color = VietDubCyan,
+                        )
+                    }
+                    LinearProgressIndicator(
+                        progress = { result.mp4Progress.coerceIn(0f, 1f) },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(6.dp)
+                            .clip(RoundedCornerShape(3.dp)),
+                        color = VietDubAccent,
+                        trackColor = VietDubSurface,
+                    )
+                }
+            }
+
+            // Nút Xuất MP4 & Nút Hủy
+            val canStartDubbing = !result.isDubbingMp4 &&
+                (result.hasSourceUrl || !result.selectedLocalVideoUri.isNullOrBlank())
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Button(
+                    onClick = onStartDubbingMp4,
+                    enabled = canStartDubbing,
+                    modifier = Modifier
+                        .weight(1f)
+                        .heightIn(min = 48.dp)
+                        .testTag("export_mp4_button"),
+                    shape = RoundedCornerShape(12.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = VietDubAccent,
+                        contentColor = VietDubOnAccent,
+                        disabledContainerColor = VietDubSurface2,
+                        disabledContentColor = VietDubTextMuted,
+                    ),
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Movie,
                         contentDescription = null,
                         modifier = Modifier.size(18.dp),
                     )
-                    Spacer(modifier = Modifier.width(4.dp))
-                    Text("Hủy")
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(if (result.isDubbingMp4) "Đang xuất MP4..." else "Ghép & Xuất MP4")
+                }
+
+                if (result.isDubbingMp4) {
+                    OutlinedButton(
+                        onClick = onCancelDubbingMp4,
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .testTag("cancel_mp4_button"),
+                        shape = RoundedCornerShape(12.dp),
+                        border = BorderStroke(1.dp, VietDubDanger),
+                        colors = ButtonDefaults.outlinedButtonColors(
+                            containerColor = VietDubSurface2,
+                            contentColor = VietDubDanger,
+                        ),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Close,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp),
+                        )
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text("Hủy")
+                    }
                 }
             }
         }

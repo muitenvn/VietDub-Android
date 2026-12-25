@@ -106,6 +106,75 @@ class VideoDubbingExporter(
         executeDownloadMp4(url, targetDir, useAntiBotClients = false, onProgress = onProgress)
     }
 
+    /**
+     * Lấy nhanh liên kết phát MP4 trực tiếp (không tải toàn bộ tệp video về máy)
+     * phục vụ chế độ "Xem ngay". Nếu thất bại, tầng gọi có thể fallback về tệp cục bộ hoặc "Xuất MP4".
+     */
+    suspend fun resolveDirectStreamUrl(
+        url: String,
+        onStatus: (String) -> Unit,
+    ): String = withContext(Dispatchers.IO) {
+        YoutubeDlInitializer.ensureInitialized(appContext) { msg -> onStatus(msg) }
+        currentCoroutineContext().ensureActive()
+
+        val isYouTube = url.contains("youtube.com", ignoreCase = true) ||
+            url.contains("youtu.be", ignoreCase = true)
+
+        if (isYouTube) {
+            val antiBotAttempt = runCatching {
+                executeResolveStreamUrl(url, useAntiBotClients = true, onStatus = onStatus)
+            }
+            antiBotAttempt.getOrNull()?.let { return@withContext it }
+            val err = antiBotAttempt.exceptionOrNull()
+            if (err is CancellationException) throw err
+        }
+
+        executeResolveStreamUrl(url, useAntiBotClients = false, onStatus = onStatus)
+    }
+
+    private fun executeResolveStreamUrl(
+        url: String,
+        useAntiBotClients: Boolean,
+        onStatus: (String) -> Unit,
+    ): String {
+        val processId = "vd_stream_${UUID.randomUUID()}"
+        activeProcessId.set(processId)
+        return try {
+            onStatus("Đang lấy luồng video để phát ngay...")
+            val request = YoutubeDLRequest(url).apply {
+                addOption("--no-playlist")
+                addOption("--no-warnings")
+                addOption("--socket-timeout", "15")
+                addOption("--get-url")
+                if (useAntiBotClients) {
+                    addOption("--extractor-args", "youtube:player_client=android_vr,tv_embedded,ios")
+                }
+                addOption("-f", "18/best[ext=mp4][vcodec^=avc1][acodec!=none]/best[ext=mp4][acodec!=none]/best")
+            }
+
+            val response = YoutubeDL.getInstance().execute(request, processId)
+            val streamUrl = response.out
+                .lineSequence()
+                .map { it.trim() }
+                .firstOrNull { it.startsWith("https://", ignoreCase = true) || it.startsWith("http://", ignoreCase = true) }
+
+            streamUrl ?: throw VietDubException.ExtractorFailed(
+                "Không lấy được luồng phát trực tiếp từ liên kết này. Bạn có thể chuyển sang \"Xuất MP4\" hoặc chọn video trên máy."
+            )
+        } catch (e: YoutubeDL.CanceledException) {
+            throw CancellationException("Đã hủy lấy luồng phát trực tiếp.", e)
+        } catch (e: VietDubException) {
+            throw e
+        } catch (e: Exception) {
+            throw VietDubException.ExtractorFailed(
+                "Không phát trực tiếp được liên kết này (${e.message ?: "lỗi mạng/nền tảng"}). Bạn có thể chuyển sang \"Xuất MP4\".",
+                e,
+            )
+        } finally {
+            activeProcessId.compareAndSet(processId, null)
+        }
+    }
+
     private fun executeDownloadMp4(
         url: String,
         targetDir: File,

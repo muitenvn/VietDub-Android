@@ -682,7 +682,7 @@ private fun VoiceSelectorCard(
         ) {
             SectionHeader(
                 title = "Giọng đọc dự kiến",
-                subtitle = "Nghe thử ngay bằng giọng hệ thống Android (miễn phí)",
+                subtitle = "Giọng Neural trực tuyến (Hoài My · Nam Minh · Google Dịch), tốc độ cao",
                 modifier = Modifier.weight(1f),
             )
             Icon(
@@ -714,14 +714,14 @@ private fun VoiceSelectorCard(
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = selectedVoice?.name ?: "Giọng tiếng Việt mặc định",
+                            text = selectedVoice?.name ?: "Hoài My · Nữ chuẩn (Tự nhiên)",
                             style = MaterialTheme.typography.titleSmall,
                             color = VietDubTextPrimary,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
                         Text(
-                            text = selectedVoice?.badge ?: "Android TTS",
+                            text = selectedVoice?.badge ?: "Edge Neural · Nhanh",
                             style = MaterialTheme.typography.bodySmall,
                             color = VietDubCyan,
                             maxLines = 1,

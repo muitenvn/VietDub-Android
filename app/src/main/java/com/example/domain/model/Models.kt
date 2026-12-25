@@ -112,6 +112,11 @@ enum class InputSourceTab {
     MANUAL_OR_FILE,
 }
 
+enum class DubbingOutputMode(val label: String, val shortHint: String) {
+    LIVE_PREVIEW("Xem ngay", "Phát lồng tiếng trực tiếp, không chờ ghép video"),
+    EXPORT_MP4("Xuất MP4", "Ghép sẵn tệp video lưu máy, xem ngoại tuyến"),
+}
+
 data class DubbedAudioSegment(
     val cueIndex: Int,
     val startMs: Long,

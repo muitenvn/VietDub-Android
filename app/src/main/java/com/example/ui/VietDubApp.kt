@@ -1,5 +1,7 @@
 package com.example.ui
 
+import android.content.Intent
+import android.net.Uri
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -46,9 +48,12 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.data.update.AppUpdateChecker
+import com.example.ui.components.AppUpdateDialog
 import com.example.ui.screens.HomeScreen
 import com.example.ui.screens.ProcessingScreen
 import com.example.ui.screens.ResultScreen
@@ -71,6 +76,25 @@ fun VietDubApp(
 ) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     val snackbarHostState = remember { SnackbarHostState() }
+    val context = LocalContext.current
+
+    val openVerifiedGitHubUrl: (String) -> Unit = remember(context, viewModel) {
+        { url ->
+            if (!AppUpdateChecker.isTrustedGitHubUrl(url)) {
+                viewModel.showTransientMessage("Liên kết tải không hợp lệ. Vui lòng mở trực tiếp kho GitHub chính thức.")
+            } else {
+                val opened = runCatching {
+                    val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    }
+                    context.startActivity(intent)
+                }.isSuccess
+                if (!opened) {
+                    viewModel.showTransientMessage("Không tìm thấy trình duyệt trên thiết bị để mở liên kết cập nhật.")
+                }
+            }
+        }
+    }
 
     LaunchedEffect(uiState.snackbarMessage) {
         val msg = uiState.snackbarMessage
@@ -166,6 +190,7 @@ fun VietDubApp(
                                     selected = selected,
                                     showRunningDot = tab == AppTab.PROCESSING && uiState.processing.isRunning,
                                     showResultDot = tab == AppTab.RESULT && uiState.result.hasResult,
+                                    showUpdateDot = tab == AppTab.SETTINGS && uiState.appUpdate.availableUpdate != null,
                                 )
                             },
                             label = {
@@ -241,6 +266,7 @@ fun VietDubApp(
                                             selected = selected,
                                             showRunningDot = tab == AppTab.PROCESSING && uiState.processing.isRunning,
                                             showResultDot = tab == AppTab.RESULT && uiState.result.hasResult,
+                                            showUpdateDot = tab == AppTab.SETTINGS && uiState.appUpdate.availableUpdate != null,
                                         )
                                     },
                                     label = {
@@ -288,6 +314,24 @@ fun VietDubApp(
                 )
             }
         }
+    }
+
+    val pendingUpdate = uiState.appUpdate.availableUpdate
+    if (uiState.appUpdate.showUpdateDialog && pendingUpdate != null) {
+        AppUpdateDialog(
+            updateInfo = pendingUpdate,
+            currentVersionLabel = uiState.appUpdate.currentVersionLabel,
+            onDownloadUpdate = { url ->
+                viewModel.dismissUpdateDialog()
+                openVerifiedGitHubUrl(url)
+            },
+            onOpenGitHubRelease = { url ->
+                viewModel.dismissUpdateDialog()
+                openVerifiedGitHubUrl(url)
+            },
+            onSkipVersion = viewModel::skipAvailableUpdate,
+            onDismiss = viewModel::dismissUpdateDialog,
+        )
     }
 }
 
@@ -350,7 +394,8 @@ private fun VietDubTabContent(
             onRemoveCharacter = viewModel::removeCharacterRole,
             onSelectCharacterVoice = viewModel::setCharacterVoice,
             onCycleCueSpeaker = viewModel::cycleCueSpeaker,
-            onAutoSplitTwoRoles = viewModel::autoSplitDialogueAlternating,
+            onAutoSplitRoles = viewModel::autoSplitDialogueAlternating,
+            onUnifySingleRole = viewModel::unifyToSingleCharacter,
             onPreviewVoice = viewModel::previewSpecificVoice,
             onOriginalVolumeChange = viewModel::setOriginalAudioVolume,
             onDubbedVolumeChange = viewModel::setDubbedAudioVolume,
@@ -359,6 +404,14 @@ private fun VietDubTabContent(
             onAutoFitSpeechSpeedChange = viewModel::setAutoFitSpeechSpeed,
             onPickLocalVideo = onOpenLocalVideoPicker,
             onClearLocalVideo = viewModel::clearLocalVideoUri,
+            onDubbingOutputModeChange = viewModel::setDubbingOutputMode,
+            onStartLiveDub = viewModel::startLiveDubSession,
+            onLiveAutoPauseChange = viewModel::setLiveAutoPauseAfterCue,
+            onLiveSkipAmbientChange = viewModel::setLiveSkipAmbientCues,
+            onCancelLiveDubPrep = viewModel::cancelLiveDubPreparation,
+            onCloseLiveDub = viewModel::closeLiveDubPlayer,
+            onSwitchLiveToExportMp4 = viewModel::switchLiveToExportMp4,
+            onLivePlaybackError = viewModel::onLiveVideoPlaybackError,
             onStartDubbingMp4 = {
                 viewModel.startDubbingMp4Export(onNeedSafFallback = onLaunchMp4SafSave)
             },
@@ -370,6 +423,7 @@ private fun VietDubTabContent(
         AppTab.SETTINGS -> SettingsScreen(
             uiState = uiState,
             onSetDefaultExportMode = viewModel::setDefaultExportMode,
+            onSetDefaultDubbingOutputMode = viewModel::setDefaultDubbingOutputMode,
             onSetPreferYoutubeDlForYouTube = viewModel::setPreferYoutubeDlForYouTube,
             onSetTranslationMode = viewModel::setTranslationMode,
             onToggleTranslationEngine = viewModel::setTranslationEngineEnabled,
@@ -384,6 +438,9 @@ private fun VietDubTabContent(
             onImportDictionaryText = viewModel::importExternalDictionaryText,
             onClearDictionary = viewModel::clearExternalDictionary,
             onTogglePreviewVoice = viewModel::toggleVoicePreview,
+            onSetAutoCheckUpdates = viewModel::setAutoCheckUpdates,
+            onCheckForUpdatesNow = { viewModel.checkForUpdates(userInitiated = true) },
+            onOpenAvailableUpdate = viewModel::openUpdateDialog,
             modifier = modifier,
         )
     }
@@ -395,6 +452,7 @@ private fun NavTabIcon(
     selected: Boolean,
     showRunningDot: Boolean,
     showResultDot: Boolean,
+    showUpdateDot: Boolean,
 ) {
     val icon: ImageVector = when (tab) {
         AppTab.HOME -> if (selected) Icons.Filled.Home else Icons.Outlined.Home
@@ -403,7 +461,7 @@ private fun NavTabIcon(
         AppTab.SETTINGS -> if (selected) Icons.Filled.Settings else Icons.Outlined.Settings
     }
 
-    if (showRunningDot || showResultDot) {
+    if (showRunningDot || showResultDot || showUpdateDot) {
         BadgedBox(
             badge = {
                 Badge(

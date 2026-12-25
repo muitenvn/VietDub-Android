@@ -1,7 +1,9 @@
 package com.example.ui.state
 
 import com.example.data.storage.UserSettings
+import com.example.data.update.AppUpdateInfo
 import com.example.domain.model.CharacterRole
+import com.example.domain.model.DubbingOutputMode
 import com.example.domain.model.ExternalDictionaryStats
 import com.example.domain.model.InputSourceTab
 import com.example.domain.model.OfflineGoogleModelUiState
@@ -53,6 +55,26 @@ data class ProcessingUiState(
         get() = if (totalCount > 0) (translatedCount.toFloat() / totalCount.toFloat()).coerceIn(0f, 1f) else null
 }
 
+data class LiveDubUiState(
+    val isActive: Boolean = false,
+    val isPreparingVideo: Boolean = false,
+    val videoSourceUri: String? = null,
+    val isLocalFileSource: Boolean = false,
+    val isSynthesizing: Boolean = false,
+    val synthesizedCount: Int = 0,
+    val totalDubbableCount: Int = 0,
+    val readyCueAudioPaths: Map<Int, String> = emptyMap(),
+    val autoPauseAfterCue: Boolean = false,
+    val skipAmbientCues: Boolean = true,
+    val statusMessage: String = "",
+    val errorMessage: String? = null,
+) {
+    val synthesisFraction: Float
+        get() = if (totalDubbableCount > 0) {
+            (synthesizedCount.toFloat() / totalDubbableCount.toFloat()).coerceIn(0f, 1f)
+        } else 0f
+}
+
 data class ResultUiState(
     val metadata: VideoMetadata? = null,
     val cues: List<SubtitleCue> = emptyList(),
@@ -61,6 +83,8 @@ data class ResultUiState(
     val searchQuery: String = "",
     val displayMode: ResultDisplayMode = ResultDisplayMode.BILINGUAL,
     val exportMode: SrtExportMode = SrtExportMode.VIETNAMESE_ONLY,
+    val dubbingOutputMode: DubbingOutputMode = DubbingOutputMode.LIVE_PREVIEW,
+    val liveDub: LiveDubUiState = LiveDubUiState(),
     val isExporting: Boolean = false,
     val lastSavedLocation: String? = null,
     val isDubbingMp4: Boolean = false,
@@ -77,6 +101,8 @@ data class ResultUiState(
 ) {
     val hasResult: Boolean get() = cues.isNotEmpty()
     val hasSourceUrl: Boolean get() = !metadata?.sourceUrl.isNullOrBlank()
+    val canStartDubbingOrLive: Boolean
+        get() = hasSourceUrl || !selectedLocalVideoUri.isNullOrBlank()
 
     val filteredCues: List<SubtitleCue>
         get() {
@@ -88,6 +114,16 @@ data class ResultUiState(
             }
         }
 }
+
+data class AppUpdateUiState(
+    val isChecking: Boolean = false,
+    val hasCheckedOnce: Boolean = false,
+    val availableUpdate: AppUpdateInfo? = null,
+    val showUpdateDialog: Boolean = false,
+    val statusMessage: String = "",
+    val isError: Boolean = false,
+    val currentVersionLabel: String = "v1.0",
+)
 
 data class VietDubUiState(
     val currentTab: AppTab = AppTab.HOME,
@@ -105,5 +141,6 @@ data class VietDubUiState(
     val previewingVoiceId: String? = null,
     val processing: ProcessingUiState = ProcessingUiState(),
     val result: ResultUiState = ResultUiState(),
+    val appUpdate: AppUpdateUiState = AppUpdateUiState(),
     val snackbarMessage: String? = null,
 )

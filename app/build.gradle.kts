@@ -19,6 +19,9 @@ android {
     versionCode = 1
     versionName = "1.0"
 
+    val ciBuildNumber = System.getenv("GITHUB_RUN_NUMBER")?.toIntOrNull() ?: 0
+    buildConfigField("int", "APP_BUILD_NUMBER", ciBuildNumber.toString())
+
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }
 

@@ -305,7 +305,7 @@ class AndroidSystemTtsProvider(
 
         val startResult = withContext(Dispatchers.Main) {
             runCatching {
-                applyVoice(engine, voice, speechRate.coerceIn(0.6f, 2.0f))
+                applyVoice(engine, voice, speechRate.coerceIn(0.5f, 6.0f))
                 val params = Bundle().apply {
                     putString(TextToSpeech.Engine.KEY_PARAM_UTTERANCE_ID, utteranceId)
                 }

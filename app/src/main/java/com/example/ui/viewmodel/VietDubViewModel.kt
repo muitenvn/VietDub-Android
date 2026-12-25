@@ -5,11 +5,14 @@ import android.net.Uri
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
+import com.example.BuildConfig
 import com.example.data.media.AndroidNativeMediaMuxer
 import com.example.data.media.VideoDubbingExporter
 import com.example.data.storage.ExternalDictionaryRepository
 import com.example.data.storage.SettingsRepository
 import com.example.data.storage.SrtFileExporter
+import com.example.data.update.AppUpdateChecker
+import com.example.data.update.UpdateCheckResult
 import com.example.data.subtitle.CompositeSubtitleExtractor
 import com.example.data.subtitle.SrtVttParser
 import com.example.data.subtitle.YouTubeInnerTubeExtractor
@@ -20,11 +23,13 @@ import com.example.data.translation.MultiEngineTranslationProvider
 import com.example.data.translation.TranslationRuntimeConfig
 import com.example.data.tts.AndroidSystemTtsProvider
 import com.example.data.tts.CompositeTtsProvider
+import com.example.data.tts.EdgeNeuralTtsProvider
 import com.example.data.tts.GoogleTranslateTtsProvider
 import com.example.data.tts.SpeakerDetector
 import com.example.data.tts.TtsTextSanitizer
 import com.example.domain.model.CharacterRole
 import com.example.domain.model.DubbedAudioSegment
+import com.example.domain.model.DubbingOutputMode
 import com.example.domain.model.InputSourceTab
 import com.example.domain.model.OnlineDictionaryPack
 import com.example.domain.model.ResultDisplayMode
@@ -42,7 +47,9 @@ import com.example.domain.provider.SubtitleExtractor
 import com.example.domain.provider.TranslationProvider
 import com.example.domain.provider.TtsProvider
 import com.example.ui.state.AppTab
+import com.example.ui.state.AppUpdateUiState
 import com.example.ui.state.JobErrorKind
+import com.example.ui.state.LiveDubUiState
 import com.example.ui.state.ProcessingStep
 import com.example.ui.state.ProcessingUiState
 import com.example.ui.state.ResultUiState
@@ -51,6 +58,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -58,11 +66,15 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import okhttp3.OkHttpClient
 import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.max
 import kotlin.math.min
 
@@ -77,18 +89,33 @@ class VietDubViewModel(
     private val mlKitOfflineTranslator: GoogleMlKitOfflineTranslator,
     private val srtFileExporter: SrtFileExporter,
     private val videoDubbingExporter: VideoDubbingExporter,
+    private val appUpdateChecker: AppUpdateChecker,
     private val cacheRootDir: File,
 ) : ViewModel() {
 
-    private val _uiState = MutableStateFlow(VietDubUiState())
+    private val _uiState = MutableStateFlow(
+        VietDubUiState(
+            appUpdate = AppUpdateUiState(
+                currentVersionLabel = AppUpdateChecker.formatCurrentVersionLabel(
+                    versionName = BuildConfig.VERSION_NAME,
+                    buildNumber = BuildConfig.APP_BUILD_NUMBER,
+                ),
+            )
+        )
+    )
     val uiState: StateFlow<VietDubUiState> = _uiState.asStateFlow()
 
     private var activeJob: Job? = null
     private var mp4DubbingJob: Job? = null
+    private var liveDubJob: Job? = null
+    private var updateCheckJob: Job? = null
+    private var hasTriggeredStartupUpdateCheck: Boolean = false
+    private var hasInitializedDubbingMode: Boolean = false
     private var pendingDubbedMp4File: File? = null
     private var activeDubbingWorkDir: File? = null
     private var cachedSourceVideoUrl: String? = null
     private var cachedSourceVideoFile: File? = null
+    private var activeLiveDubCacheDir: File? = null
 
     init {
         observeSettings()
@@ -100,11 +127,26 @@ class VietDubViewModel(
     private fun observeSettings() {
         viewModelScope.launch {
             settingsRepository.settingsFlow.collect { saved ->
+                val applyInitialDubMode = !hasInitializedDubbingMode
+                hasInitializedDubbingMode = true
                 _uiState.update { state ->
                     state.copy(
                         settings = saved,
-                        result = state.result.copy(exportMode = saved.defaultExportMode),
+                        result = state.result.copy(
+                            exportMode = saved.defaultExportMode,
+                            dubbingOutputMode = if (applyInitialDubMode) {
+                                saved.defaultDubbingOutputMode
+                            } else {
+                                state.result.dubbingOutputMode
+                            },
+                        ),
                     )
+                }
+                if (!hasTriggeredStartupUpdateCheck) {
+                    hasTriggeredStartupUpdateCheck = true
+                    if (saved.autoCheckUpdates) {
+                        checkForUpdates(userInitiated = false)
+                    }
                 }
             }
         }
@@ -122,11 +164,22 @@ class VietDubViewModel(
     private fun loadAvailableVoices() {
         viewModelScope.launch {
             val voices = ttsProvider.listVoices()
+            var migratedVoiceId: String? = null
             _uiState.update { state ->
                 val currentSelected = state.settings.selectedVoiceId
-                val validSelected = voices.firstOrNull { it.id == currentSelected && it.isAvailableNow }
+                val preferredLegacyMappedId = when {
+                    currentSelected.contains("nam", ignoreCase = true) -> EdgeNeuralTtsProvider.VOICE_NAMMINH_CHUAN
+                    currentSelected.contains("tre_em", ignoreCase = true) -> EdgeNeuralTtsProvider.VOICE_TRE_EM
+                    currentSelected.startsWith("char_preset:") || currentSelected.startsWith("android_tts:") ->
+                        EdgeNeuralTtsProvider.VOICE_HOAIMY_CHUAN
+                    else -> currentSelected
+                }
+                val validSelected = voices.firstOrNull { it.id == preferredLegacyMappedId && it.isAvailableNow }
                     ?: voices.firstOrNull { it.isAvailableNow }
                     ?: voices.firstOrNull()
+                if (validSelected != null && validSelected.id != currentSelected) {
+                    migratedVoiceId = validSelected.id
+                }
                 state.copy(
                     availableVoices = voices,
                     settings = if (validSelected != null && validSelected.id != currentSelected) {
@@ -136,6 +189,7 @@ class VietDubViewModel(
                     }
                 )
             }
+            migratedVoiceId?.let { settingsRepository.setSelectedVoiceId(it) }
         }
     }
 
@@ -230,6 +284,22 @@ class VietDubViewModel(
 
     fun setDefaultExportMode(mode: SrtExportMode) {
         viewModelScope.launch { settingsRepository.setDefaultExportMode(mode) }
+    }
+
+    fun setDefaultDubbingOutputMode(mode: DubbingOutputMode) {
+        viewModelScope.launch {
+            settingsRepository.setDefaultDubbingOutputMode(mode)
+            _uiState.update { state ->
+                state.copy(
+                    result = if (state.result.isDubbingMp4 || state.result.liveDub.isActive) {
+                        state.result
+                    } else {
+                        state.result.copy(dubbingOutputMode = mode)
+                    },
+                    snackbarMessage = "Đã đặt chế độ mặc định: ${mode.label}",
+                )
+            }
+        }
     }
 
     fun setPreferYoutubeDlForYouTube(prefer: Boolean) {
@@ -609,17 +679,36 @@ class VietDubViewModel(
                     CharacterRole("char_2", "Nhân vật 2", secondVoice, 1),
                 )
             }
-            val r1 = roles[0].id
-            val r2 = roles[1].id
-            val updatedCues = state.result.cues.mapIndexed { idx, cue ->
-                cue.copy(speakerId = if (idx % 2 == 0) r1 else r2)
-            }
+            val updatedCues = SpeakerDetector.distributeCuesAcrossRoles(state.result.cues, roles)
             state.copy(
                 result = state.result.copy(
                     characters = roles,
                     cues = updatedCues,
                 ),
-                snackbarMessage = "Đã chia xen kẽ 2 nhân vật (${roles[0].name} & ${roles[1].name}) cho ${updatedCues.size} câu.",
+                snackbarMessage = "Đã chia đều ${updatedCues.size} câu cho ${roles.size} nhân vật.",
+            )
+        }
+    }
+
+    fun unifyToSingleCharacter() {
+        _uiState.update { state ->
+            if (state.result.cues.isEmpty()) return@update state
+            val primary = state.result.characters.firstOrNull()?.copy(
+                id = SubtitleCue.DEFAULT_SPEAKER_ID,
+                colorIndex = 0,
+            ) ?: CharacterRole(
+                id = SubtitleCue.DEFAULT_SPEAKER_ID,
+                name = "Nhân vật 1",
+                voiceId = state.settings.selectedVoiceId,
+                colorIndex = 0,
+            )
+            val updatedCues = state.result.cues.map { it.copy(speakerId = primary.id) }
+            state.copy(
+                result = state.result.copy(
+                    characters = listOf(primary),
+                    cues = updatedCues,
+                ),
+                snackbarMessage = "Đã gộp toàn bộ ${updatedCues.size} câu về 1 giọng thống nhất (${primary.name}).",
             )
         }
     }
@@ -705,6 +794,17 @@ class VietDubViewModel(
                     }
                 )
 
+                val filteredSpeechCues = extracted.cues
+                    .filterNot { TtsTextSanitizer.isPureAmbientOrNonSpeech(it.originalText) }
+                    .mapIndexed { idx, cue -> cue.copy(index = idx + 1) }
+                val cuesForTranslation = filteredSpeechCues.ifEmpty { extracted.cues }
+                val droppedAmbientCount = (extracted.cues.size - cuesForTranslation.size).coerceAtLeast(0)
+                val ambientFilterNote = if (droppedAmbientCount > 0) {
+                    " (đã lọc bỏ $droppedAmbientCount đoạn âm thanh môi trường/tiếng thở)"
+                } else {
+                    ""
+                }
+
                 _uiState.update { s ->
                     s.copy(
                         processing = s.processing.copy(
@@ -712,8 +812,8 @@ class VietDubViewModel(
                             completedSteps = setOf(ProcessingStep.EXTRACT_SUBTITLES),
                             activeExtractorLabel = extracted.extractorUsed,
                             sourceSummary = extracted.metadata.title,
-                            statusMessage = "Đã lấy ${extracted.cues.size} câu phụ đề. Đang chuẩn hóa mốc thời gian...",
-                            totalCount = extracted.cues.size,
+                            statusMessage = "Đã lấy ${cuesForTranslation.size} câu thoại$ambientFilterNote. Đang chuẩn hóa mốc thời gian...",
+                            totalCount = cuesForTranslation.size,
                         )
                     )
                 }
@@ -726,13 +826,13 @@ class VietDubViewModel(
 
                 val startTranslateMsg = when (settings.translationMode) {
                     TranslationMode.GOOGLE_OFFLINE_MLKIT ->
-                        "Bắt đầu dịch ${extracted.cues.size} câu bằng Google Dịch Offline (ML Kit · không giới hạn 429)..."
+                        "Bắt đầu dịch ${cuesForTranslation.size} câu bằng Google Dịch Offline (ML Kit · không giới hạn 429)..."
                     TranslationMode.DICTIONARY_ONLY_OFFLINE ->
-                        "Bắt đầu dịch nhanh ${extracted.cues.size} câu bằng từ điển của app (0 API)..."
+                        "Bắt đầu dịch nhanh ${cuesForTranslation.size} câu bằng từ điển của app (0 API)..."
                     TranslationMode.MULTI_API_FAST ->
-                        "Bắt đầu dịch song song ${extracted.cues.size} câu qua ${settings.enabledTranslationEngines.size} API miễn phí..."
+                        "Bắt đầu dịch song song ${cuesForTranslation.size} câu qua ${settings.enabledTranslationEngines.size} API miễn phí..."
                     TranslationMode.SINGLE_GOOGLE_FREE ->
-                        "Bắt đầu dịch ${extracted.cues.size} câu bằng Google Dịch online (xoay 3 cổng)..."
+                        "Bắt đầu dịch ${cuesForTranslation.size} câu bằng Google Dịch online (xoay 3 cổng)..."
                 }
 
                 _uiState.update { s ->
@@ -745,13 +845,13 @@ class VietDubViewModel(
                             ),
                             statusMessage = startTranslateMsg,
                             translatedCount = 0,
-                            totalCount = extracted.cues.size,
+                            totalCount = cuesForTranslation.size,
                         )
                     )
                 }
 
                 val translatedCues = translationProvider.translateCues(
-                    cues = extracted.cues,
+                    cues = cuesForTranslation,
                     sourceLang = effectiveSourceLang,
                     targetLang = settings.targetLang,
                     onProgress = { done, total, statusMsg ->
@@ -774,6 +874,7 @@ class VietDubViewModel(
                         cues = translatedCues,
                         availableVoices = s.availableVoices,
                         defaultVoiceId = s.settings.selectedVoiceId,
+                        isAutoGenerated = extracted.metadata.isAutoGenerated,
                     )
                     s.copy(
                         currentTab = AppTab.RESULT,
@@ -794,6 +895,7 @@ class VietDubViewModel(
                             extractorUsed = extracted.extractorUsed,
                             displayMode = ResultDisplayMode.BILINGUAL,
                             exportMode = s.settings.defaultExportMode,
+                            dubbingOutputMode = s.settings.defaultDubbingOutputMode,
                         ),
                     )
                 }
@@ -841,15 +943,20 @@ class VietDubViewModel(
                     )
                 }
 
+                val filteredManualCues = parsedCues
+                    .filterNot { TtsTextSanitizer.isPureAmbientOrNonSpeech(it.originalText) }
+                    .mapIndexed { idx, cue -> cue.copy(index = idx + 1) }
+                val cuesForManualTranslation = filteredManualCues.ifEmpty { parsedCues }
+
                 val startManualMsg = when (settings.translationMode) {
                     TranslationMode.GOOGLE_OFFLINE_MLKIT ->
-                        "Đang dịch ${parsedCues.size} câu bằng Google Dịch Offline (ML Kit · không giới hạn 429)..."
+                        "Đang dịch ${cuesForManualTranslation.size} câu bằng Google Dịch Offline (ML Kit · không giới hạn 429)..."
                     TranslationMode.DICTIONARY_ONLY_OFFLINE ->
-                        "Đang dịch offline ${parsedCues.size} câu bằng từ điển của app (0 API)..."
+                        "Đang dịch offline ${cuesForManualTranslation.size} câu bằng từ điển của app (0 API)..."
                     TranslationMode.MULTI_API_FAST ->
-                        "Đang dịch song song ${parsedCues.size} câu qua ${settings.enabledTranslationEngines.size} API miễn phí..."
+                        "Đang dịch song song ${cuesForManualTranslation.size} câu qua ${settings.enabledTranslationEngines.size} API miễn phí..."
                     TranslationMode.SINGLE_GOOGLE_FREE ->
-                        "Đang dịch ${parsedCues.size} câu bằng Google Dịch online (xoay 3 cổng)..."
+                        "Đang dịch ${cuesForManualTranslation.size} câu bằng Google Dịch online (xoay 3 cổng)..."
                 }
 
                 _uiState.update { s ->
@@ -862,13 +969,13 @@ class VietDubViewModel(
                             ),
                             statusMessage = startManualMsg,
                             translatedCount = 0,
-                            totalCount = parsedCues.size,
+                            totalCount = cuesForManualTranslation.size,
                         )
                     )
                 }
 
                 val translatedCues = translationProvider.translateCues(
-                    cues = parsedCues,
+                    cues = cuesForManualTranslation,
                     sourceLang = settings.sourceLang,
                     targetLang = settings.targetLang,
                     onProgress = { done, total, statusMsg ->
@@ -904,6 +1011,7 @@ class VietDubViewModel(
                         cues = translatedCues,
                         availableVoices = s.availableVoices,
                         defaultVoiceId = s.settings.selectedVoiceId,
+                        isAutoGenerated = false,
                     )
                     s.copy(
                         currentTab = AppTab.RESULT,
@@ -924,6 +1032,7 @@ class VietDubViewModel(
                             extractorUsed = if (fileName != null) "Tệp cục bộ ($fileName)" else "Bản chép lời dán tay",
                             displayMode = ResultDisplayMode.BILINGUAL,
                             exportMode = s.settings.defaultExportMode,
+                            dubbingOutputMode = s.settings.defaultDubbingOutputMode,
                         ),
                     )
                 }
@@ -1084,7 +1193,7 @@ class VietDubViewModel(
 
     fun setDubbedSpeechSpeed(speed: Float) {
         _uiState.update {
-            it.copy(result = it.result.copy(dubbedSpeechSpeed = speed.coerceIn(0.8f, 2.0f)))
+            it.copy(result = it.result.copy(dubbedSpeechSpeed = speed.coerceIn(0.8f, 4.0f)))
         }
     }
 
@@ -1118,6 +1227,382 @@ class VietDubViewModel(
         }
     }
 
+    fun setDubbingOutputMode(mode: DubbingOutputMode) {
+        val current = _uiState.value.result.dubbingOutputMode
+        if (current == mode) return
+        _uiState.update { state ->
+            val updatedLive = if (mode == DubbingOutputMode.EXPORT_MP4 && state.result.liveDub.isActive) {
+                state.result.liveDub.copy(isActive = false, statusMessage = "")
+            } else {
+                state.result.liveDub
+            }
+            state.copy(
+                result = state.result.copy(
+                    dubbingOutputMode = mode,
+                    liveDub = updatedLive,
+                )
+            )
+        }
+    }
+
+    fun setLiveAutoPauseAfterCue(enabled: Boolean) {
+        _uiState.update { state ->
+            state.copy(
+                result = state.result.copy(
+                    liveDub = state.result.liveDub.copy(autoPauseAfterCue = enabled)
+                )
+            )
+        }
+    }
+
+    fun setLiveSkipAmbientCues(enabled: Boolean) {
+        _uiState.update { state ->
+            state.copy(
+                result = state.result.copy(
+                    liveDub = state.result.liveDub.copy(skipAmbientCues = enabled)
+                )
+            )
+        }
+    }
+
+    fun closeLiveDubPlayer() {
+        _uiState.update { state ->
+            state.copy(
+                result = state.result.copy(
+                    liveDub = state.result.liveDub.copy(isActive = false)
+                )
+            )
+        }
+    }
+
+    fun cancelLiveDubPreparation() {
+        liveDubJob?.cancel()
+        liveDubJob = null
+        videoDubbingExporter.cancelActive()
+        _uiState.update { state ->
+            state.copy(
+                result = state.result.copy(
+                    liveDub = state.result.liveDub.copy(
+                        isPreparingVideo = false,
+                        isSynthesizing = false,
+                        statusMessage = "Đã tạm dừng tạo giọng đọc nền.",
+                    )
+                )
+            )
+        }
+    }
+
+    fun switchLiveToExportMp4() {
+        liveDubJob?.cancel()
+        liveDubJob = null
+        _uiState.update { state ->
+            state.copy(
+                result = state.result.copy(
+                    dubbingOutputMode = DubbingOutputMode.EXPORT_MP4,
+                    liveDub = state.result.liveDub.copy(
+                        isActive = false,
+                        isPreparingVideo = false,
+                        isSynthesizing = false,
+                        errorMessage = null,
+                    ),
+                ),
+                snackbarMessage = "Đã chuyển sang chế độ Xuất MP4 để ghép và lưu video về máy.",
+            )
+        }
+    }
+
+    fun onLiveVideoPlaybackError(detail: String? = null) {
+        val cachedFile = cachedSourceVideoFile
+        val currentUri = _uiState.value.result.liveDub.videoSourceUri
+        if (cachedFile != null && cachedFile.exists() && cachedFile.length() > 10_000L && currentUri != cachedFile.absolutePath) {
+            _uiState.update { state ->
+                state.copy(
+                    result = state.result.copy(
+                        liveDub = state.result.liveDub.copy(
+                            videoSourceUri = cachedFile.absolutePath,
+                            isLocalFileSource = true,
+                            errorMessage = null,
+                            statusMessage = "Đang chuyển sang bản video tạm đã lưu trên máy...",
+                        )
+                    )
+                )
+            }
+            return
+        }
+        val msg = detail?.takeIf { it.isNotBlank() }
+            ?: "Trình phát trực tiếp không mở được luồng video này. Bạn có thể chọn video .mp4 trên máy hoặc bấm \"Chuyển sang Xuất MP4\"."
+        _uiState.update { state ->
+            state.copy(
+                result = state.result.copy(
+                    liveDub = state.result.liveDub.copy(
+                        isPreparingVideo = false,
+                        errorMessage = msg,
+                    )
+                )
+            )
+        }
+    }
+
+    fun startLiveDubSession(forceRegenerateAudio: Boolean = false) {
+        val state = _uiState.value
+        val result = state.result
+        if (result.cues.isEmpty()) return
+
+        val localUriStr = result.selectedLocalVideoUri
+        val sourceUrl = result.metadata?.sourceUrl.orEmpty()
+        if (localUriStr.isNullOrBlank() && sourceUrl.isBlank()) {
+            _uiState.update {
+                it.copy(
+                    snackbarMessage = "Hãy chọn tệp video .mp4 từ máy hoặc dịch từ liên kết video để dùng chế độ Xem ngay."
+                )
+            }
+            return
+        }
+
+        val voicesById = state.availableVoices.filter { it.isAvailableNow }.associateBy { it.id }
+        val defaultVoice = voicesById[state.settings.selectedVoiceId]
+            ?: state.availableVoices.firstOrNull { it.isAvailableNow }
+            ?: VoiceOption(
+                id = EdgeNeuralTtsProvider.VOICE_HOAIMY_CHUAN,
+                name = "Hoài My · Nữ chuẩn (Tự nhiên)",
+                languageTag = "vi-VN",
+                providerType = VoiceProviderType.FREE_ONLINE_EDGE_STAGE2,
+                isAvailableNow = true,
+                badge = "Edge Neural · Nhanh · Chỉnh tốc độ",
+                nativeVoiceKey = "vi-VN-HoaiMyNeural",
+            )
+        val voiceByRoleId: Map<String, VoiceOption> = result.characters.associate { role ->
+            role.id to (voicesById[role.voiceId] ?: defaultVoice)
+        }
+
+        val baseSpeed = result.dubbedSpeechSpeed.coerceIn(0.8f, 4.0f)
+        val autoFitSpeed = result.autoFitSpeechSpeed
+        val skipAmbient = result.liveDub.skipAmbientCues
+
+        val cuesToDub = result.cues.filter { cue ->
+            val raw = cue.translatedText.ifBlank { cue.originalText }.trim()
+            if (raw.isBlank()) return@filter false
+            if (skipAmbient && cue.originalText.isNotBlank() && TtsTextSanitizer.isPureAmbientOrNonSpeech(cue.originalText)) {
+                return@filter false
+            }
+            true
+        }
+
+        val reuseExistingAudio = !forceRegenerateAudio &&
+            result.liveDub.readyCueAudioPaths.isNotEmpty() &&
+            !result.liveDub.isSynthesizing
+        val reuseExistingVideo = !localUriStr.isNullOrBlank() ||
+            (!result.liveDub.videoSourceUri.isNullOrBlank() && result.liveDub.errorMessage == null)
+
+        val resolvedImmediateUri: String? = when {
+            !localUriStr.isNullOrBlank() -> localUriStr
+            cachedSourceVideoUrl == sourceUrl && cachedSourceVideoFile?.exists() == true && (cachedSourceVideoFile?.length() ?: 0L) > 10_000L ->
+                cachedSourceVideoFile?.absolutePath
+            reuseExistingVideo -> result.liveDub.videoSourceUri
+            else -> null
+        }
+
+        _uiState.update { s ->
+            val prevLive = s.result.liveDub
+            s.copy(
+                result = s.result.copy(
+                    dubbingOutputMode = DubbingOutputMode.LIVE_PREVIEW,
+                    liveDub = prevLive.copy(
+                        isActive = true,
+                        isPreparingVideo = resolvedImmediateUri == null,
+                        videoSourceUri = resolvedImmediateUri,
+                        isLocalFileSource = !localUriStr.isNullOrBlank() || resolvedImmediateUri?.startsWith("/") == true,
+                        isSynthesizing = !reuseExistingAudio && cuesToDub.isNotEmpty(),
+                        synthesizedCount = if (reuseExistingAudio) prevLive.synthesizedCount else 0,
+                        totalDubbableCount = if (reuseExistingAudio) prevLive.totalDubbableCount else cuesToDub.size,
+                        readyCueAudioPaths = if (reuseExistingAudio) prevLive.readyCueAudioPaths else emptyMap(),
+                        errorMessage = null,
+                        statusMessage = if (resolvedImmediateUri == null) {
+                            "Đang chuẩn bị luồng phát và tạo trước giọng đọc..."
+                        } else {
+                            "Đang tạo giọng đọc tiếng Việt để xem ngay..."
+                        },
+                    ),
+                )
+            )
+        }
+
+        if (resolvedImmediateUri != null && reuseExistingAudio) {
+            return
+        }
+
+        liveDubJob?.cancel()
+        liveDubJob = viewModelScope.launch {
+            coroutineScope {
+                val videoJob = if (resolvedImmediateUri == null) {
+                    launch(Dispatchers.IO) {
+                        runCatching {
+                            videoDubbingExporter.resolveDirectStreamUrl(
+                                url = sourceUrl,
+                                onStatus = { msg ->
+                                    _uiState.update { s ->
+                                        s.copy(result = s.result.copy(liveDub = s.result.liveDub.copy(statusMessage = msg)))
+                                    }
+                                },
+                            )
+                        }.onSuccess { streamUrl ->
+                            _uiState.update { s ->
+                                s.copy(
+                                    result = s.result.copy(
+                                        liveDub = s.result.liveDub.copy(
+                                            isPreparingVideo = false,
+                                            videoSourceUri = streamUrl,
+                                            isLocalFileSource = false,
+                                            errorMessage = null,
+                                            statusMessage = "Video đã sẵn sàng phát ngay!",
+                                        )
+                                    )
+                                )
+                            }
+                        }.onFailure { err ->
+                            if (err is CancellationException) throw err
+                            val msg = (err as? VietDubException)?.userMessage
+                                ?: "Không lấy được luồng phát trực tiếp từ liên kết này. Bạn có thể chuyển sang \"Xuất MP4\" hoặc chọn tệp video trên máy."
+                            _uiState.update { s ->
+                                s.copy(
+                                    result = s.result.copy(
+                                        liveDub = s.result.liveDub.copy(
+                                            isPreparingVideo = false,
+                                            errorMessage = msg,
+                                            statusMessage = "",
+                                        )
+                                    )
+                                )
+                            }
+                        }
+                    }
+                } else null
+
+                val ttsJob = if (!reuseExistingAudio && cuesToDub.isNotEmpty()) {
+                    launch(Dispatchers.IO) {
+                        clearLiveDubAudioCache()
+                        val cacheDir = File(cacheRootDir, "live_dub_${System.currentTimeMillis()}").apply { mkdirs() }
+                        activeLiveDubCacheDir = cacheDir
+
+                        val total = cuesToDub.size
+                        val completed = AtomicInteger(0)
+                        val readyMap = ConcurrentHashMap<Int, String>()
+                        val estimatedMsPerCharByVoice = ConcurrentHashMap<String, Float>()
+                        val workerLimit = Semaphore(permits = 6)
+
+                        try {
+                            cuesToDub.mapIndexed { idx, cue ->
+                                async(Dispatchers.IO) {
+                                    workerLimit.withPermit {
+                                        coroutineContext.ensureActive()
+                                        val rawText = cue.translatedText.ifBlank { cue.originalText }.trim()
+                                        val cleanText = TtsTextSanitizer.sanitizeForSpeech(
+                                            SpeakerDetector.stripSpeakerLabelForSpeech(rawText)
+                                        )
+                                        if (cleanText.isBlank()) {
+                                            val done = completed.incrementAndGet()
+                                            _uiState.update { s ->
+                                                s.copy(
+                                                    result = s.result.copy(
+                                                        liveDub = s.result.liveDub.copy(synthesizedCount = done)
+                                                    )
+                                                )
+                                            }
+                                            return@withPermit
+                                        }
+
+                                        val cueVoice = voiceByRoleId[cue.speakerId] ?: defaultVoice
+                                        var estimatedMsPerChar = estimatedMsPerCharByVoice[cueVoice.id] ?: 62f
+                                        val cueDurationMs = (cue.endMs - cue.startMs).coerceAtLeast(300L)
+                                        val nextStartMs = cuesToDub.getOrNull(idx + 1)?.startMs
+                                        val availableWindowMs = if (nextStartMs != null && nextStartMs > cue.startMs + 80L) {
+                                            min((nextStartMs - cue.startMs - 20L).coerceAtLeast(220L), cueDurationMs + 350L)
+                                        } else {
+                                            cueDurationMs
+                                        }
+
+                                        var targetRate = baseSpeed
+                                        if (autoFitSpeed) {
+                                            val est1xMs = (cleanText.length * estimatedMsPerChar).toLong() + 100L
+                                            val neededRate = est1xMs.toFloat() / availableWindowMs.toFloat()
+                                            targetRate = max(baseSpeed, neededRate).coerceIn(0.5f, 4.0f)
+                                        }
+
+                                        val wavOut = File(cacheDir, "live_cue_${cue.index}_${idx}.wav")
+                                        val wavPath = runCatching {
+                                            ttsProvider.synthesizeToFile(
+                                                text = cleanText,
+                                                voice = cueVoice,
+                                                speechRate = targetRate,
+                                                outputFilePath = wavOut.absolutePath,
+                                            )
+                                        }.getOrDefault("")
+
+                                        if (wavPath.isNotBlank() && File(wavPath).length() > 44L) {
+                                            readyMap[cue.index] = wavPath
+                                            if (autoFitSpeed && cleanText.length >= 6) {
+                                                val actualMs = readWavDurationMs(File(wavPath))
+                                                if (actualMs > 180L) {
+                                                    val obs = ((actualMs - 90L).coerceAtLeast(70L) * targetRate) / cleanText.length.toFloat()
+                                                    estimatedMsPerChar = (estimatedMsPerChar * 0.70f) + (obs.coerceIn(32f, 125f) * 0.30f)
+                                                    estimatedMsPerCharByVoice[cueVoice.id] = estimatedMsPerChar
+                                                }
+                                            }
+                                        }
+
+                                        val done = completed.incrementAndGet()
+                                        if (done <= 6 || done == total || done % 2 == 0) {
+                                            val snapshot = HashMap(readyMap)
+                                            _uiState.update { s ->
+                                                s.copy(
+                                                    result = s.result.copy(
+                                                        liveDub = s.result.liveDub.copy(
+                                                            synthesizedCount = done,
+                                                            readyCueAudioPaths = snapshot,
+                                                            statusMessage = if (done < total) {
+                                                                "Đã sẵn sàng $done/$total câu giọng Việt (có thể xem ngay)."
+                                                            } else {
+                                                                "Đã tạo xong toàn bộ $total câu giọng Việt."
+                                                            },
+                                                        )
+                                                    )
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }.awaitAll()
+
+                            val finalSnapshot = HashMap(readyMap)
+                            _uiState.update { s ->
+                                s.copy(
+                                    result = s.result.copy(
+                                        liveDub = s.result.liveDub.copy(
+                                            isSynthesizing = false,
+                                            synthesizedCount = total,
+                                            readyCueAudioPaths = finalSnapshot,
+                                            statusMessage = "Đã tạo xong toàn bộ ${finalSnapshot.size}/$total câu giọng Việt.",
+                                        )
+                                    )
+                                )
+                            }
+                        } catch (_: CancellationException) {
+                            // Giữ nguyên các câu đã tạo để người dùng vẫn nghe được phần đó
+                        }
+                    }
+                } else null
+
+                videoJob?.join()
+                ttsJob?.join()
+            }
+        }
+    }
+
+    private fun clearLiveDubAudioCache() {
+        runCatching { activeLiveDubCacheDir?.deleteRecursively() }
+        activeLiveDubCacheDir = null
+    }
+
     fun startDubbingMp4Export(onNeedSafFallback: (suggestedFileName: String) -> Unit) {
         val state = _uiState.value
         val result = state.result
@@ -1136,12 +1621,13 @@ class VietDubViewModel(
         val defaultVoice = voicesById[state.settings.selectedVoiceId]
             ?: state.availableVoices.firstOrNull { it.isAvailableNow }
             ?: VoiceOption(
-                id = AndroidSystemTtsProvider.DEFAULT_ANDROID_VOICE_ID,
-                name = "Nam chuẩn (Dẫn chuyện)",
+                id = EdgeNeuralTtsProvider.VOICE_HOAIMY_CHUAN,
+                name = "Hoài My · Nữ chuẩn (Tự nhiên)",
                 languageTag = "vi-VN",
-                providerType = VoiceProviderType.ANDROID_SYSTEM_TTS,
+                providerType = VoiceProviderType.FREE_ONLINE_EDGE_STAGE2,
                 isAvailableNow = true,
-                badge = "Miễn phí · Offline",
+                badge = "Edge Neural · Nhanh · Chỉnh tốc độ",
+                nativeVoiceKey = "vi-VN-HoaiMyNeural",
             )
         val roleById = result.characters.associateBy { it.id }
         val voiceByRoleId: Map<String, VoiceOption> = result.characters.associate { role ->
@@ -1160,7 +1646,7 @@ class VietDubViewModel(
             )
         }
 
-        val baseSpeed = result.dubbedSpeechSpeed.coerceIn(0.8f, 2.0f)
+        val baseSpeed = result.dubbedSpeechSpeed.coerceIn(0.8f, 4.0f)
         val autoFitSpeed = result.autoFitSpeechSpeed
         val releaseMs = result.duckingReleaseMs.coerceIn(100L, 1500L)
 
@@ -1235,100 +1721,105 @@ class VietDubViewModel(
 
                     val ttsDeferred = async(Dispatchers.IO) {
                         val ttsDir = File(workDir, "tts").apply { mkdirs() }
-                        val list = ArrayList<DubbedAudioSegment>(cuesToDub.size)
-                        // Hiệu chuẩn tốc độ đọc thực tế riêng cho từng giọng nhân vật (EMA)
-                        val estimatedMsPerCharByVoice = HashMap<String, Float>()
+                        val totalCues = cuesToDub.size
+                        val completedCount = AtomicInteger(0)
+                        // Hiệu chuẩn tốc độ đọc thực tế riêng cho từng giọng nhân vật (an toàn đa luồng)
+                        val estimatedMsPerCharByVoice = ConcurrentHashMap<String, Float>()
+                        // Tạo âm thanh song song 6 luồng đồng thời cho Edge Neural / Google Online -> nhanh gấp 5-6 lần
+                        val workerLimit = Semaphore(permits = 6)
 
-                        for ((idx, cue) in cuesToDub.withIndex()) {
-                            coroutineContext.ensureActive()
-                            val rawText = cue.translatedText.ifBlank { cue.originalText }.trim()
-                            val withoutSpeakerPrefix = SpeakerDetector.stripSpeakerLabelForSpeech(rawText)
-                            val textToSpeak = TtsTextSanitizer.sanitizeForSpeech(withoutSpeakerPrefix)
-                            if (textToSpeak.isBlank()) {
-                                ttsFrac = (idx + 1).toFloat() / cuesToDub.size.toFloat()
-                                continue
-                            }
+                        val generatedSegments = coroutineScope {
+                            cuesToDub.mapIndexed { idx, cue ->
+                                async(Dispatchers.IO) {
+                                    workerLimit.withPermit {
+                                        coroutineContext.ensureActive()
+                                        if (cue.originalText.isNotBlank() && TtsTextSanitizer.isPureAmbientOrNonSpeech(cue.originalText)) {
+                                            val done = completedCount.incrementAndGet()
+                                            ttsFrac = done.toFloat() / totalCues.toFloat()
+                                            return@withPermit null
+                                        }
+                                        val rawText = cue.translatedText.ifBlank { cue.originalText }.trim()
+                                        val withoutSpeakerPrefix = SpeakerDetector.stripSpeakerLabelForSpeech(rawText)
+                                        val textToSpeak = TtsTextSanitizer.sanitizeForSpeech(withoutSpeakerPrefix)
+                                        if (textToSpeak.isBlank()) {
+                                            val done = completedCount.incrementAndGet()
+                                            ttsFrac = done.toFloat() / totalCues.toFloat()
+                                            return@withPermit null
+                                        }
 
-                            val cueVoice = voiceByRoleId[cue.speakerId] ?: defaultVoice
-                            val roleName = roleById[cue.speakerId]?.name
-                            val supportsDynamicSpeed = cueVoice.providerType != VoiceProviderType.GOOGLE_TRANSLATE_FREE_ONLINE
-                            var estimatedMsPerChar = estimatedMsPerCharByVoice[cueVoice.id] ?: 68f
+                                        val cueVoice = voiceByRoleId[cue.speakerId] ?: defaultVoice
+                                        val roleName = roleById[cue.speakerId]?.name
+                                        var estimatedMsPerChar = estimatedMsPerCharByVoice[cueVoice.id] ?: 62f
 
-                            val wavOut = File(ttsDir, "cue_${cue.index}_${idx}.wav")
+                                        val wavOut = File(ttsDir, "cue_${cue.index}_${idx}.wav")
 
-                            val cueDurationMs = (cue.endMs - cue.startMs).coerceAtLeast(350L)
-                            val nextStartMs = cuesToDub.getOrNull(idx + 1)?.startMs
-                            val availableWindowMs = if (nextStartMs != null && nextStartMs > cue.startMs) {
-                                max(cueDurationMs, min(nextStartMs - cue.startMs, cueDurationMs + 500L))
-                            } else {
-                                cueDurationMs
-                            }
+                                        val cueDurationMs = (cue.endMs - cue.startMs).coerceAtLeast(300L)
+                                        val nextStartMs = cuesToDub.getOrNull(idx + 1)?.startMs
+                                        val availableWindowMs = if (nextStartMs != null && nextStartMs > cue.startMs + 80L) {
+                                            val strictGapWindow = (nextStartMs - cue.startMs - 20L).coerceAtLeast(220L)
+                                            min(strictGapWindow, cueDurationMs + 350L)
+                                        } else {
+                                            cueDurationMs
+                                        }
 
-                            var targetRate = if (supportsDynamicSpeed) baseSpeed else 1.0f
-                            if (autoFitSpeed && supportsDynamicSpeed) {
-                                val est1xMs = (textToSpeak.length * estimatedMsPerChar).toLong() + 120L
-                                val neededRate = est1xMs.toFloat() / availableWindowMs.toFloat()
-                                targetRate = max(baseSpeed, neededRate).coerceIn(0.8f, 1.90f)
-                            }
+                                        // Cả Edge Neural (SSML + SOLA) và Google Dịch Online (SOLA) đều hỗ trợ chỉnh tốc độ trực tiếp không giới hạn trần
+                                        var targetRate = baseSpeed
+                                        if (autoFitSpeed) {
+                                            val est1xMs = (textToSpeak.length * estimatedMsPerChar).toLong() + 100L
+                                            val neededRate = est1xMs.toFloat() / availableWindowMs.toFloat()
+                                            targetRate = max(baseSpeed, neededRate).coerceIn(0.5f, 6.0f)
+                                        }
 
-                            ttsFrac = idx.toFloat() / cuesToDub.size.toFloat()
-                            val speakerTag = if (roleById.size > 1 && !roleName.isNullOrBlank()) " · $roleName" else ""
-                            updatePrepProgress(
-                                "Đang tạo giọng câu ${idx + 1}/${cuesToDub.size}$speakerTag (${String.format(java.util.Locale.US, "%.2fx", targetRate)})..."
-                            )
-                            var wavPath = ttsProvider.synthesizeToFile(
-                                text = textToSpeak,
-                                voice = cueVoice,
-                                speechRate = targetRate,
-                                outputFilePath = wavOut.absolutePath,
-                            )
-                            if (wavPath.isBlank()) {
-                                continue
-                            }
-
-                            // Cập nhật hệ số ms/ký tự thực tế và chỉ tổng hợp lại khi thực sự vượt khung đáng kể
-                            if (autoFitSpeed && supportsDynamicSpeed) {
-                                val actualMs = readWavDurationMs(File(wavPath))
-                                if (actualMs > 180L && textToSpeak.length >= 6) {
-                                    val observed1xMsPerChar =
-                                        ((actualMs - 110L).coerceAtLeast(80L) * targetRate) / textToSpeak.length.toFloat()
-                                    val clampedObserved = observed1xMsPerChar.coerceIn(35f, 130f)
-                                    estimatedMsPerChar = (estimatedMsPerChar * 0.70f) + (clampedObserved * 0.30f)
-                                    estimatedMsPerCharByVoice[cueVoice.id] = estimatedMsPerChar
-                                }
-                                if (targetRate < 1.92f && actualMs > (availableWindowMs * 1.16f).toLong()) {
-                                    val ratio = actualMs.toFloat() / availableWindowMs.toFloat()
-                                    val adjustedRate = (targetRate * ratio).coerceIn(baseSpeed, 2.0f)
-                                    if (adjustedRate > targetRate + 0.10f) {
-                                        val retriedPath = ttsProvider.synthesizeToFile(
+                                        val wavPath = ttsProvider.synthesizeToFile(
                                             text = textToSpeak,
                                             voice = cueVoice,
-                                            speechRate = adjustedRate,
+                                            speechRate = targetRate,
                                             outputFilePath = wavOut.absolutePath,
                                         )
-                                        if (retriedPath.isNotBlank()) {
-                                            wavPath = retriedPath
+
+                                        val done = completedCount.incrementAndGet()
+                                        ttsFrac = done.toFloat() / totalCues.toFloat()
+                                        val speakerTag = if (roleById.size > 1 && !roleName.isNullOrBlank()) " · $roleName" else ""
+                                        if (done == 1 || done == totalCues || done % 2 == 0) {
+                                            updatePrepProgress(
+                                                "Đang tạo giọng song song $done/$totalCues$speakerTag (${String.format(java.util.Locale.US, "%.2fx", targetRate)})..."
+                                            )
                                         }
+
+                                        if (wavPath.isBlank()) {
+                                            return@withPermit null
+                                        }
+
+                                        // Cập nhật EMA ms/ký tự thực tế cho các câu tiếp theo; phần vượt nhẹ (nếu có) sẽ được bộ SOLA của MediaMuxer ép khớp 100%
+                                        if (autoFitSpeed && textToSpeak.length >= 6) {
+                                            val actualMs = readWavDurationMs(File(wavPath))
+                                            if (actualMs > 180L) {
+                                                val observed1xMsPerChar =
+                                                    ((actualMs - 90L).coerceAtLeast(70L) * targetRate) / textToSpeak.length.toFloat()
+                                                val clampedObserved = observed1xMsPerChar.coerceIn(32f, 125f)
+                                                estimatedMsPerChar = (estimatedMsPerChar * 0.70f) + (clampedObserved * 0.30f)
+                                                estimatedMsPerCharByVoice[cueVoice.id] = estimatedMsPerChar
+                                            }
+                                        }
+
+                                        DubbedAudioSegment(
+                                            cueIndex = cue.index,
+                                            startMs = cue.startMs,
+                                            endMs = cue.endMs,
+                                            audioFilePath = wavPath,
+                                        )
                                     }
                                 }
-                            }
-
-                            list.add(
-                                DubbedAudioSegment(
-                                    cueIndex = cue.index,
-                                    startMs = cue.startMs,
-                                    endMs = cue.endMs,
-                                    audioFilePath = wavPath,
-                                )
-                            )
+                            }.awaitAll().filterNotNull()
                         }
+
                         ttsFrac = 1f
-                        if (list.isEmpty()) {
+                        if (generatedSegments.isEmpty()) {
                             throw VietDubException.ExtractorFailed(
                                 "Không còn câu thoại hợp lệ để lồng tiếng sau khi lọc ký tự nền/âm nhạc."
                             )
                         }
-                        list
+                        generatedSegments
                     }
 
                     videoDeferred.await() to ttsDeferred.await()
@@ -1562,6 +2053,126 @@ class VietDubViewModel(
         _uiState.update { it.copy(snackbarMessage = null) }
     }
 
+    fun showTransientMessage(message: String) {
+        if (message.isBlank()) return
+        _uiState.update { it.copy(snackbarMessage = message) }
+    }
+
+    fun setAutoCheckUpdates(enabled: Boolean) {
+        viewModelScope.launch {
+            settingsRepository.setAutoCheckUpdates(enabled)
+            _uiState.update {
+                it.copy(
+                    snackbarMessage = if (enabled) {
+                        "Đã bật tự động kiểm tra cập nhật khi mở ứng dụng."
+                    } else {
+                        "Đã tắt tự động kiểm tra cập nhật. Bạn vẫn có thể kiểm tra thủ công trong Cài đặt."
+                    }
+                )
+            }
+        }
+    }
+
+    fun checkForUpdates(userInitiated: Boolean) {
+        if (_uiState.value.appUpdate.isChecking) return
+        updateCheckJob?.cancel()
+        updateCheckJob = viewModelScope.launch {
+            _uiState.update { state ->
+                state.copy(
+                    appUpdate = state.appUpdate.copy(
+                        isChecking = true,
+                        isError = false,
+                        statusMessage = if (userInitiated) "Đang kiểm tra bản mới trên GitHub..." else state.appUpdate.statusMessage,
+                    )
+                )
+            }
+
+            val outcome = appUpdateChecker.checkLatestRelease(
+                currentVersionName = BuildConfig.VERSION_NAME,
+                currentBuildNumber = BuildConfig.APP_BUILD_NUMBER,
+            )
+
+            when (outcome) {
+                is UpdateCheckResult.UpdateAvailable -> {
+                    val skippedTag = _uiState.value.settings.skippedUpdateTag
+                    val shouldShowDialog = userInitiated || skippedTag != outcome.info.tagName
+                    _uiState.update { state ->
+                        state.copy(
+                            appUpdate = state.appUpdate.copy(
+                                isChecking = false,
+                                hasCheckedOnce = true,
+                                availableUpdate = outcome.info,
+                                showUpdateDialog = shouldShowDialog,
+                                isError = false,
+                                statusMessage = "Có bản cập nhật mới: ${outcome.info.tagName}",
+                            ),
+                        )
+                    }
+                }
+
+                is UpdateCheckResult.UpToDate -> {
+                    _uiState.update { state ->
+                        state.copy(
+                            appUpdate = state.appUpdate.copy(
+                                isChecking = false,
+                                hasCheckedOnce = true,
+                                availableUpdate = null,
+                                showUpdateDialog = false,
+                                isError = false,
+                                statusMessage = "Bạn đang dùng bản mới nhất (${outcome.latestTag}).",
+                            ),
+                            snackbarMessage = if (userInitiated) {
+                                "Ứng dụng đang ở bản mới nhất (${outcome.latestTag})."
+                            } else {
+                                state.snackbarMessage
+                            },
+                        )
+                    }
+                }
+
+                is UpdateCheckResult.Error -> {
+                    _uiState.update { state ->
+                        state.copy(
+                            appUpdate = state.appUpdate.copy(
+                                isChecking = false,
+                                hasCheckedOnce = true,
+                                isError = userInitiated,
+                                statusMessage = if (userInitiated) outcome.message else state.appUpdate.statusMessage,
+                            ),
+                            snackbarMessage = if (userInitiated) outcome.message else state.snackbarMessage,
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    fun openUpdateDialog() {
+        if (_uiState.value.appUpdate.availableUpdate == null) return
+        _uiState.update { state ->
+            state.copy(appUpdate = state.appUpdate.copy(showUpdateDialog = true))
+        }
+    }
+
+    fun dismissUpdateDialog() {
+        _uiState.update { state ->
+            state.copy(appUpdate = state.appUpdate.copy(showUpdateDialog = false))
+        }
+    }
+
+    fun skipAvailableUpdate() {
+        val tag = _uiState.value.appUpdate.availableUpdate?.tagName ?: return
+        viewModelScope.launch {
+            settingsRepository.setSkippedUpdateTag(tag)
+            _uiState.update { state ->
+                state.copy(
+                    appUpdate = state.appUpdate.copy(showUpdateDialog = false),
+                    snackbarMessage = "Đã bỏ qua thông báo cho bản $tag. Bạn vẫn có thể cập nhật trong Cài đặt.",
+                )
+            }
+        }
+    }
+
     fun getSttStatusName(): String = speechToTextProvider.displayName
     fun getMuxerStatusName(): String = mediaMuxer.displayName
     fun getTranslationProviderName(): String = translationProvider.displayName
@@ -1583,10 +2194,15 @@ class VietDubViewModel(
         runCatching { cachedSourceVideoFile?.delete() }
         cachedSourceVideoFile = null
         runCatching { File(cacheRootDir, "source_video_cache").deleteRecursively() }
+        liveDubJob?.cancel()
+        liveDubJob = null
+        clearLiveDubAudioCache()
     }
 
     override fun onCleared() {
         super.onCleared()
+        updateCheckJob?.cancel()
+        liveDubJob?.cancel()
         cancelPreviousQuietly()
         cancelDubbingInternal()
         clearCachedSourceVideo()
@@ -1632,9 +2248,10 @@ class VietDubViewModel(
                         mlKitOfflineTranslator = mlKitOffline,
                         configProvider = { translationConfigCache },
                     )
-                    val androidTts = AndroidSystemTtsProvider(context)
+                    val edgeNeuralTts = EdgeNeuralTtsProvider(context, httpClient)
                     val googleOnlineTts = GoogleTranslateTtsProvider(context, httpClient)
-                    val compositeTts = CompositeTtsProvider(androidTts, googleOnlineTts)
+                    val androidTts = AndroidSystemTtsProvider(context)
+                    val compositeTts = CompositeTtsProvider(edgeNeuralTts, googleOnlineTts, androidTts)
 
                     val vm = VietDubViewModel(
                         subtitleExtractor = compositeExtractor,
@@ -1647,6 +2264,7 @@ class VietDubViewModel(
                         mlKitOfflineTranslator = mlKitOffline,
                         srtFileExporter = SrtFileExporter(context),
                         videoDubbingExporter = VideoDubbingExporter(context),
+                        appUpdateChecker = AppUpdateChecker(httpClient),
                         cacheRootDir = context.cacheDir,
                     )
                     vm.viewModelScope.launch {

@@ -23,6 +23,7 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Groups
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.RecordVoiceOver
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.SwapHoriz
@@ -88,7 +89,8 @@ fun CharacterCastCard(
     onRemoveCharacter: (String) -> Unit,
     onSelectCharacterVoice: (roleId: String, voiceId: String) -> Unit,
     onPreviewVoice: (VoiceOption) -> Unit,
-    onAutoSplitTwoRoles: () -> Unit,
+    onAutoSplitRoles: () -> Unit,
+    onUnifySingleRole: () -> Unit,
 ) {
     val usableVoices = remember(availableVoices) { availableVoices.filter { it.isAvailableNow } }
 
@@ -183,7 +185,7 @@ fun CharacterCastCard(
 
             if (canAutoSplit) {
                 OutlinedButton(
-                    onClick = onAutoSplitTwoRoles,
+                    onClick = onAutoSplitRoles,
                     enabled = !isBusy,
                     modifier = Modifier
                         .weight(1f)
@@ -205,11 +207,38 @@ fun CharacterCastCard(
                     )
                     Spacer(modifier = Modifier.width(4.dp))
                     Text(
-                        text = "Chia 2 vai xen kẽ",
+                        text = if (characters.size <= 1) "Chia 2 vai" else "Chia ${characters.size} vai",
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
                 }
+            }
+        }
+
+        if (characters.size > 1) {
+            OutlinedButton(
+                onClick = onUnifySingleRole,
+                enabled = !isBusy,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 48.dp)
+                    .testTag("unify_single_character_button"),
+                shape = RoundedCornerShape(10.dp),
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                border = BorderStroke(1.dp, VietDubBorder),
+                colors = ButtonDefaults.outlinedButtonColors(
+                    containerColor = VietDubSurface2,
+                    contentColor = VietDubTextSecondary,
+                    disabledContentColor = VietDubTextMuted,
+                ),
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Person,
+                    contentDescription = null,
+                    modifier = Modifier.size(18.dp),
+                )
+                Spacer(modifier = Modifier.width(6.dp))
+                Text("Gộp tất cả về 1 giọng thống nhất")
             }
         }
     }
