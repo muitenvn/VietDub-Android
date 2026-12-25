@@ -1,9 +1,11 @@
 package com.example.data.tts
 
 import android.content.Context
+import android.media.AudioAttributes
 import android.media.MediaPlayer
 import android.os.Handler
 import android.os.Looper
+import android.util.Log
 import com.example.domain.model.VietDubException
 import com.example.domain.model.VoiceOption
 import com.example.domain.model.VoiceProviderType
@@ -23,9 +25,11 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.FileInputStream
 import java.io.IOException
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 
 /**
@@ -49,6 +53,7 @@ class GoogleTranslateTtsProvider(
     private val activePreviewCall = AtomicReference<Call?>(null)
     private var mediaPlayer: MediaPlayer? = null
     private var previewCallback: ((Boolean) -> Unit)? = null
+    private val previewToken = AtomicLong(0L)
     private val hostRotation = AtomicInteger(0)
 
     private val ttsEndpoints = listOf(
@@ -84,8 +89,10 @@ class GoogleTranslateTtsProvider(
         voice: VoiceOption,
         sampleText: String,
         onSpeakingStateChanged: (Boolean) -> Unit,
+        onError: ((String) -> Unit)?,
     ) {
-        stopPreview()
+        val token = previewToken.incrementAndGet()
+        stopPreviewInternal(notifyOldCallback = true)
         previewCallback = onSpeakingStateChanged
         val cleanText = TtsTextSanitizer.sanitizeForSpeech(sampleText).ifBlank { sampleText.trim() }
         if (cleanText.isBlank()) {
@@ -94,14 +101,17 @@ class GoogleTranslateTtsProvider(
         }
 
         val previewSpeed = if (voice.id == VOICE_VI_FEMALE_FAST) 1.25f else 1.0f
-        mainHandler.post { onSpeakingStateChanged(true) }
+        mainHandler.post {
+            if (previewToken.get() == token) onSpeakingStateChanged(true)
+        }
         previewJob = previewScope.launch {
-            val previewMp3 = File(appContext.cacheDir, "gtts_preview.mp3")
-            val previewWav = File(appContext.cacheDir, "gtts_preview.wav")
+            val previewMp3 = File(appContext.cacheDir, "gtts_preview_${token}.mp3")
+            val previewWav = File(appContext.cacheDir, "gtts_preview_${token}.wav")
             try {
                 val mp3Bytes = fetchMp3Chunk(cleanText.take(MAX_CHUNK_CHARS), isPreview = true)
+                if (previewToken.get() != token) return@launch
                 previewMp3.writeBytes(mp3Bytes)
-                val playPath = if (previewSpeed > 1.02f) {
+                val playFile = if (previewSpeed > 1.02f) {
                     val decoded = Mp3ToWavDecoder.decodeMp3FileToMonoPcm(previewMp3)
                     if (decoded.pcmBytes.isNotEmpty()) {
                         val scaled = Mp3ToWavDecoder.applySpeedToMonoPcmBytes(
@@ -110,55 +120,142 @@ class GoogleTranslateTtsProvider(
                             speedFactor = previewSpeed,
                         )
                         Mp3ToWavDecoder.writeWavFile(previewWav, scaled, decoded.sampleRate, channels = 1)
-                        previewWav.absolutePath
+                        runCatching { previewMp3.delete() }
+                        previewWav
                     } else {
-                        previewMp3.absolutePath
+                        previewMp3
                     }
                 } else {
-                    previewMp3.absolutePath
+                    previewMp3
                 }
 
                 mainHandler.post {
-                    runCatching {
-                        mediaPlayer?.release()
-                        mediaPlayer = MediaPlayer().apply {
-                            setDataSource(playPath)
-                            setOnCompletionListener {
-                                previewCallback?.invoke(false)
-                                runCatching { release() }
-                                mediaPlayer = null
-                            }
-                            setOnErrorListener { _, _, _ ->
-                                previewCallback?.invoke(false)
-                                runCatching { release() }
-                                mediaPlayer = null
-                                true
-                            }
-                            prepare()
-                            start()
-                        }
-                    }.onFailure {
-                        previewCallback?.invoke(false)
+                    if (previewToken.get() != token) {
+                        runCatching { playFile.delete() }
+                        return@post
+                    }
+                    playPreviewFile(
+                        file = playFile,
+                        token = token,
+                        onSpeakingStateChanged = onSpeakingStateChanged,
+                        onError = onError,
+                    )
+                }
+            } catch (ce: kotlinx.coroutines.CancellationException) {
+                runCatching { previewMp3.delete() }
+                runCatching { previewWav.delete() }
+                throw ce
+            } catch (e: Exception) {
+                runCatching { previewMp3.delete() }
+                runCatching { previewWav.delete() }
+                val detail = (e as? VietDubException)?.userMessage
+                    ?: e.message
+                    ?: "Google Dịch TTS không phản hồi."
+                Log.w(TAG, "Google TTS preview failed: $detail", e)
+                mainHandler.post {
+                    if (previewToken.get() == token) {
+                        onSpeakingStateChanged(false)
+                        onError?.invoke(detail)
                     }
                 }
-            } catch (_: Exception) {
-                mainHandler.post { previewCallback?.invoke(false) }
+            }
+        }
+    }
+
+    private fun playPreviewFile(
+        file: File,
+        token: Long,
+        onSpeakingStateChanged: (Boolean) -> Unit,
+        onError: ((String) -> Unit)?,
+    ) {
+        var fis: FileInputStream? = null
+        runCatching {
+            releaseCurrentMediaPlayer()
+            fis = FileInputStream(file)
+            val mp = MediaPlayer()
+            mp.setAudioAttributes(
+                AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_MEDIA)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                    .build()
+            )
+            mp.setDataSource(fis!!.fd)
+            mp.setVolume(1.0f, 1.0f)
+            mp.setOnPreparedListener { prepared ->
+                if (previewToken.get() != token) {
+                    runCatching { prepared.release() }
+                    runCatching { file.delete() }
+                    return@setOnPreparedListener
+                }
+                runCatching { prepared.start() }.onFailure { err ->
+                    if (previewToken.get() == token) {
+                        onSpeakingStateChanged(false)
+                        onError?.invoke("Không phát được giọng Google Dịch: ${err.message ?: "lỗi MediaPlayer"}.")
+                    }
+                    releaseCurrentMediaPlayer()
+                    runCatching { file.delete() }
+                }
+            }
+            mp.setOnCompletionListener {
+                if (previewToken.get() == token) {
+                    onSpeakingStateChanged(false)
+                }
+                releaseCurrentMediaPlayer()
+                runCatching { file.delete() }
+            }
+            mp.setOnErrorListener { _, what, extra ->
+                if (previewToken.get() == token) {
+                    onSpeakingStateChanged(false)
+                    onError?.invoke("Lỗi trình phát âm thanh Google Dịch (mã $what/$extra).")
+                }
+                releaseCurrentMediaPlayer()
+                runCatching { file.delete() }
+                true
+            }
+            mediaPlayer = mp
+            mp.prepareAsync()
+        }.onFailure { err ->
+            releaseCurrentMediaPlayer()
+            runCatching { file.delete() }
+            if (previewToken.get() == token) {
+                onSpeakingStateChanged(false)
+                onError?.invoke("Không mở được âm thanh Google Dịch: ${err.message ?: "lỗi không rõ"}.")
+            }
+        }
+        runCatching { fis?.close() }
+    }
+
+    private fun releaseCurrentMediaPlayer() {
+        val old = mediaPlayer
+        mediaPlayer = null
+        if (old != null) {
+            runCatching {
+                old.setOnPreparedListener(null)
+                old.setOnCompletionListener(null)
+                old.setOnErrorListener(null)
+                if (old.isPlaying) old.stop()
+                old.release()
+            }
+        }
+    }
+
+    private fun stopPreviewInternal(notifyOldCallback: Boolean) {
+        val oldCallback = previewCallback
+        previewCallback = null
+        previewJob?.cancel()
+        previewJob = null
+        activePreviewCall.getAndSet(null)?.cancel()
+        mainHandler.post {
+            releaseCurrentMediaPlayer()
+            if (notifyOldCallback) {
+                oldCallback?.invoke(false)
             }
         }
     }
 
     override fun stopPreview() {
-        previewJob?.cancel()
-        previewJob = null
-        activePreviewCall.getAndSet(null)?.cancel()
-        mainHandler.post {
-            runCatching {
-                mediaPlayer?.stop()
-                mediaPlayer?.release()
-            }
-            mediaPlayer = null
-            previewCallback?.invoke(false)
-        }
+        previewToken.incrementAndGet()
+        stopPreviewInternal(notifyOldCallback = true)
     }
 
     override suspend fun synthesizeToFile(
@@ -286,6 +383,7 @@ class GoogleTranslateTtsProvider(
     }
 
     companion object {
+        private const val TAG = "GoogleTranslateTts"
         const val VOICE_VI_FEMALE_ONLINE = "gtts:vi_female_online"
         const val VOICE_VI_FEMALE_FAST = "gtts:vi_female_fast"
         private const val MAX_CHUNK_CHARS = 180

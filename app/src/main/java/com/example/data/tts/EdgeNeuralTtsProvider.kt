@@ -1,9 +1,11 @@
 package com.example.data.tts
 
 import android.content.Context
+import android.media.AudioAttributes
 import android.media.MediaPlayer
 import android.os.Handler
 import android.os.Looper
+import android.util.Log
 import com.example.domain.model.VietDubException
 import com.example.domain.model.VoiceOption
 import com.example.domain.model.VoiceProviderType
@@ -27,6 +29,7 @@ import okhttp3.WebSocketListener
 import okio.ByteString
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.FileInputStream
 import java.io.IOException
 import java.security.MessageDigest
 import java.security.SecureRandom
@@ -62,6 +65,7 @@ class EdgeNeuralTtsProvider(
     private val activePreviewSocket = AtomicReference<WebSocket?>(null)
     private var mediaPlayer: MediaPlayer? = null
     private var previewCallback: ((Boolean) -> Unit)? = null
+    private val previewToken = AtomicLong(0L)
 
     private data class EdgeVoiceSpec(
         val id: String,
@@ -171,8 +175,10 @@ class EdgeNeuralTtsProvider(
         voice: VoiceOption,
         sampleText: String,
         onSpeakingStateChanged: (Boolean) -> Unit,
+        onError: ((String) -> Unit)?,
     ) {
-        stopPreview()
+        val token = previewToken.incrementAndGet()
+        stopPreviewInternal(notifyOldCallback = true)
         previewCallback = onSpeakingStateChanged
         val cleanText = TtsTextSanitizer.sanitizeForSpeech(sampleText).ifBlank { sampleText.trim() }
         if (cleanText.isBlank()) {
@@ -181,9 +187,11 @@ class EdgeNeuralTtsProvider(
         }
 
         val spec = specById[voice.id] ?: voiceSpecs.first()
-        mainHandler.post { onSpeakingStateChanged(true) }
+        mainHandler.post {
+            if (previewToken.get() == token) onSpeakingStateChanged(true)
+        }
         previewJob = previewScope.launch {
-            val previewFile = File(appContext.cacheDir, "edge_preview.mp3")
+            val previewFile = File(appContext.cacheDir, "edge_preview_${token}.mp3")
             try {
                 val mp3Bytes = synthesizeMp3WithRetry(
                     text = cleanText.take(400),
@@ -191,48 +199,139 @@ class EdgeNeuralTtsProvider(
                     ssmlRate = spec.baseRateMultiplier.coerceIn(0.6f, 2.0f),
                     isPreview = true,
                 )
+                if (previewToken.get() != token) {
+                    runCatching { previewFile.delete() }
+                    return@launch
+                }
                 previewFile.writeBytes(mp3Bytes)
                 mainHandler.post {
-                    runCatching {
-                        mediaPlayer?.release()
-                        mediaPlayer = MediaPlayer().apply {
-                            setDataSource(previewFile.absolutePath)
-                            setOnCompletionListener {
-                                previewCallback?.invoke(false)
-                                runCatching { release() }
-                                mediaPlayer = null
-                            }
-                            setOnErrorListener { _, _, _ ->
-                                previewCallback?.invoke(false)
-                                runCatching { release() }
-                                mediaPlayer = null
-                                true
-                            }
-                            prepare()
-                            start()
-                        }
-                    }.onFailure {
-                        previewCallback?.invoke(false)
+                    if (previewToken.get() != token) {
+                        runCatching { previewFile.delete() }
+                        return@post
+                    }
+                    playPreviewFile(
+                        file = previewFile,
+                        token = token,
+                        onSpeakingStateChanged = onSpeakingStateChanged,
+                        onError = onError,
+                    )
+                }
+            } catch (ce: kotlinx.coroutines.CancellationException) {
+                runCatching { previewFile.delete() }
+                throw ce
+            } catch (e: Exception) {
+                runCatching { previewFile.delete() }
+                val detail = (e as? VietDubException)?.userMessage
+                    ?: e.message
+                    ?: "Edge Neural không phản hồi."
+                Log.w(TAG, "Edge Neural preview failed: $detail", e)
+                mainHandler.post {
+                    if (previewToken.get() == token) {
+                        onSpeakingStateChanged(false)
+                        onError?.invoke(detail)
                     }
                 }
-            } catch (_: Exception) {
-                mainHandler.post { previewCallback?.invoke(false) }
+            }
+        }
+    }
+
+    private fun playPreviewFile(
+        file: File,
+        token: Long,
+        onSpeakingStateChanged: (Boolean) -> Unit,
+        onError: ((String) -> Unit)?,
+    ) {
+        var fis: FileInputStream? = null
+        runCatching {
+            releaseCurrentMediaPlayer()
+            fis = FileInputStream(file)
+            val mp = MediaPlayer()
+            mp.setAudioAttributes(
+                AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_MEDIA)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                    .build()
+            )
+            mp.setDataSource(fis!!.fd)
+            mp.setVolume(1.0f, 1.0f)
+            mp.setOnPreparedListener { prepared ->
+                if (previewToken.get() != token) {
+                    runCatching { prepared.release() }
+                    runCatching { file.delete() }
+                    return@setOnPreparedListener
+                }
+                runCatching { prepared.start() }.onFailure { err ->
+                    Log.w(TAG, "Edge Neural start failed", err)
+                    if (previewToken.get() == token) {
+                        onSpeakingStateChanged(false)
+                        onError?.invoke("Không phát được âm thanh nghe thử: ${err.message ?: "lỗi MediaPlayer"}.")
+                    }
+                    releaseCurrentMediaPlayer()
+                    runCatching { file.delete() }
+                }
+            }
+            mp.setOnCompletionListener {
+                if (previewToken.get() == token) {
+                    onSpeakingStateChanged(false)
+                }
+                releaseCurrentMediaPlayer()
+                runCatching { file.delete() }
+            }
+            mp.setOnErrorListener { _, what, extra ->
+                Log.w(TAG, "Edge Neural MediaPlayer error what=$what extra=$extra")
+                if (previewToken.get() == token) {
+                    onSpeakingStateChanged(false)
+                    onError?.invoke("Lỗi trình phát âm thanh (mã $what/$extra).")
+                }
+                releaseCurrentMediaPlayer()
+                runCatching { file.delete() }
+                true
+            }
+            mediaPlayer = mp
+            mp.prepareAsync()
+        }.onFailure { err ->
+            Log.w(TAG, "Edge Neural MediaPlayer init failed", err)
+            releaseCurrentMediaPlayer()
+            runCatching { file.delete() }
+            if (previewToken.get() == token) {
+                onSpeakingStateChanged(false)
+                onError?.invoke("Không mở được tệp âm thanh nghe thử: ${err.message ?: "lỗi không rõ"}.")
+            }
+        }
+        runCatching { fis?.close() }
+    }
+
+    private fun releaseCurrentMediaPlayer() {
+        val old = mediaPlayer
+        mediaPlayer = null
+        if (old != null) {
+            runCatching {
+                old.setOnPreparedListener(null)
+                old.setOnCompletionListener(null)
+                old.setOnErrorListener(null)
+                if (old.isPlaying) old.stop()
+                old.release()
+            }
+        }
+    }
+
+    private fun stopPreviewInternal(notifyOldCallback: Boolean) {
+        val oldCallback = previewCallback
+        previewCallback = null
+        previewJob?.cancel()
+        previewJob = null
+        activePreviewSocket.getAndSet(null)?.cancel()
+        mainHandler.post {
+            releaseCurrentMediaPlayer()
+            if (notifyOldCallback) {
+                oldCallback?.invoke(false)
             }
         }
     }
 
     override fun stopPreview() {
-        previewJob?.cancel()
-        previewJob = null
-        activePreviewSocket.getAndSet(null)?.cancel()
-        mainHandler.post {
-            runCatching {
-                mediaPlayer?.stop()
-                mediaPlayer?.release()
-            }
-            mediaPlayer = null
-            previewCallback?.invoke(false)
-        }
+        previewToken.incrementAndGet()
+        stopPreviewInternal(notifyOldCallback = true)
     }
 
     override suspend fun synthesizeToFile(
@@ -350,7 +449,6 @@ class EdgeNeuralTtsProvider(
             .header("Cache-Control", "no-cache")
             .header("Origin", EDGE_ORIGIN)
             .header("User-Agent", EDGE_USER_AGENT)
-            .header("Accept-Encoding", "gzip, deflate, br")
             .header("Accept-Language", "en-US,en;q=0.9")
             .header("Cookie", "muid=$muid;")
             .build()
@@ -398,7 +496,7 @@ class EdgeNeuralTtsProvider(
                 if (raw.size < 2) return
                 val headerLen = ((raw[0].toInt() and 0xFF) shl 8) or (raw[1].toInt() and 0xFF)
                 val audioOffset = 2 + headerLen
-                if (audioOffset >= raw.size) return
+                if (headerLen < 0 || audioOffset >= raw.size) return
                 val headerText = String(raw, 2, headerLen, Charsets.UTF_8)
                 if (headerText.contains("Path:audio")) {
                     audioBuffer.write(raw, audioOffset, raw.size - audioOffset)
@@ -489,6 +587,7 @@ class EdgeNeuralTtsProvider(
 
         const val DEFAULT_EDGE_VOICE_ID = VOICE_HOAIMY_CHUAN
 
+        private const val TAG = "EdgeNeuralTts"
         private const val MAX_CHUNK_CHARS = 380
         private const val TRUSTED_CLIENT_TOKEN = "6A5AA1D4EAFF4E9FB37E23D68491D6F4"
         private const val CHROMIUM_FULL_VERSION = "143.0.3650.75"

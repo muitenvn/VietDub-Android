@@ -7,6 +7,8 @@ import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.example.BuildConfig
 import com.example.data.media.AndroidNativeMediaMuxer
+import com.example.data.media.AudioSpeechAlignmentHelper
+import com.example.data.media.CueTimingWindow
 import com.example.data.media.VideoDubbingExporter
 import com.example.data.storage.ExternalDictionaryRepository
 import com.example.data.storage.SettingsRepository
@@ -25,6 +27,7 @@ import com.example.data.tts.AndroidSystemTtsProvider
 import com.example.data.tts.CompositeTtsProvider
 import com.example.data.tts.EdgeNeuralTtsProvider
 import com.example.data.tts.GoogleTranslateTtsProvider
+import com.example.data.tts.Mp3ToWavDecoder
 import com.example.data.tts.SpeakerDetector
 import com.example.data.tts.TtsTextSanitizer
 import com.example.domain.model.CharacterRole
@@ -91,6 +94,7 @@ class VietDubViewModel(
     private val videoDubbingExporter: VideoDubbingExporter,
     private val appUpdateChecker: AppUpdateChecker,
     private val cacheRootDir: File,
+    private val appContext: Context? = null,
 ) : ViewModel() {
 
     private val _uiState = MutableStateFlow(
@@ -167,14 +171,8 @@ class VietDubViewModel(
             var migratedVoiceId: String? = null
             _uiState.update { state ->
                 val currentSelected = state.settings.selectedVoiceId
-                val preferredLegacyMappedId = when {
-                    currentSelected.contains("nam", ignoreCase = true) -> EdgeNeuralTtsProvider.VOICE_NAMMINH_CHUAN
-                    currentSelected.contains("tre_em", ignoreCase = true) -> EdgeNeuralTtsProvider.VOICE_TRE_EM
-                    currentSelected.startsWith("char_preset:") || currentSelected.startsWith("android_tts:") ->
-                        EdgeNeuralTtsProvider.VOICE_HOAIMY_CHUAN
-                    else -> currentSelected
-                }
-                val validSelected = voices.firstOrNull { it.id == preferredLegacyMappedId && it.isAvailableNow }
+                val validSelected = voices.firstOrNull { it.id == currentSelected && it.isAvailableNow }
+                    ?: voices.firstOrNull { it.id == EdgeNeuralTtsProvider.DEFAULT_EDGE_VOICE_ID && it.isAvailableNow }
                     ?: voices.firstOrNull { it.isAvailableNow }
                     ?: voices.firstOrNull()
                 if (validSelected != null && validSelected.id != currentSelected) {
@@ -535,22 +533,41 @@ class VietDubViewModel(
             return
         }
         if (!voice.isAvailableNow) {
-            _uiState.update { it.copy(snackbarMessage = "Giọng ${voice.name} chưa sẵn sàng trên thiết bị này.") }
+            val msg = "Giọng ${voice.name} chưa sẵn sàng trên thiết bị này."
+            _uiState.update { it.copy(previewErrorMessage = msg, snackbarMessage = msg) }
             return
         }
         val sample = "Xin chào! Đây là giọng ${voice.name.substringBefore(" (")} trên VietDub."
-        _uiState.update { it.copy(isPreviewingVoice = true, previewingVoiceId = voice.id) }
-        ttsProvider.previewVoice(voice, sample) { speaking ->
-            _uiState.update { cur ->
-                if (!speaking && cur.previewingVoiceId == voice.id) {
-                    cur.copy(isPreviewingVoice = false, previewingVoiceId = null)
-                } else if (speaking) {
-                    cur.copy(isPreviewingVoice = true, previewingVoiceId = voice.id)
-                } else {
-                    cur
-                }
-            }
+        _uiState.update {
+            it.copy(
+                isPreviewingVoice = true,
+                previewingVoiceId = voice.id,
+                previewErrorMessage = null,
+            )
         }
+        ttsProvider.previewVoice(
+            voice = voice,
+            sampleText = sample,
+            onSpeakingStateChanged = { speaking ->
+                _uiState.update { cur ->
+                    if (!speaking && cur.previewingVoiceId == voice.id) {
+                        cur.copy(isPreviewingVoice = false, previewingVoiceId = null)
+                    } else if (speaking) {
+                        cur.copy(isPreviewingVoice = true, previewingVoiceId = voice.id)
+                    } else {
+                        cur
+                    }
+                }
+            },
+            onError = { errMsg ->
+                _uiState.update { cur ->
+                    cur.copy(
+                        previewErrorMessage = errMsg,
+                        snackbarMessage = errMsg,
+                    )
+                }
+            },
+        )
     }
 
     fun addCharacterRole() {
@@ -1402,6 +1419,7 @@ class VietDubViewModel(
             else -> null
         }
 
+        val isImmediateLocal = !localUriStr.isNullOrBlank() || resolvedImmediateUri?.startsWith("/") == true
         _uiState.update { s ->
             val prevLive = s.result.liveDub
             s.copy(
@@ -1411,16 +1429,26 @@ class VietDubViewModel(
                         isActive = true,
                         isPreparingVideo = resolvedImmediateUri == null,
                         videoSourceUri = resolvedImmediateUri,
-                        isLocalFileSource = !localUriStr.isNullOrBlank() || resolvedImmediateUri?.startsWith("/") == true,
+                        isLocalFileSource = isImmediateLocal,
                         isSynthesizing = !reuseExistingAudio && cuesToDub.isNotEmpty(),
                         synthesizedCount = if (reuseExistingAudio) prevLive.synthesizedCount else 0,
                         totalDubbableCount = if (reuseExistingAudio) prevLive.totalDubbableCount else cuesToDub.size,
                         readyCueAudioPaths = if (reuseExistingAudio) prevLive.readyCueAudioPaths else emptyMap(),
+                        cueSpeedMultipliers = if (reuseExistingAudio) prevLive.cueSpeedMultipliers else emptyMap(),
+                        alignedCueWindows = if (reuseExistingAudio) prevLive.alignedCueWindows else emptyMap(),
+                        isAudioAligned = if (reuseExistingAudio) prevLive.isAudioAligned else false,
+                        alignmentLabel = if (reuseExistingAudio) {
+                            prevLive.alignmentLabel
+                        } else if (isImmediateLocal) {
+                            "Đang nghe dò tiếng nói từ tệp video gốc..."
+                        } else {
+                            "Khớp phụ đề + tự nén tốc độ giọng Việt"
+                        },
                         errorMessage = null,
                         statusMessage = if (resolvedImmediateUri == null) {
                             "Đang chuẩn bị luồng phát và tạo trước giọng đọc..."
                         } else {
-                            "Đang tạo giọng đọc tiếng Việt để xem ngay..."
+                            "Đang căn tiếng nói & tạo giọng đọc tiếng Việt..."
                         },
                     ),
                 )
@@ -1487,8 +1515,39 @@ class VietDubViewModel(
                         val total = cuesToDub.size
                         val completed = AtomicInteger(0)
                         val readyMap = ConcurrentHashMap<Int, String>()
+                        val speedMap = ConcurrentHashMap<Int, Float>()
                         val estimatedMsPerCharByVoice = ConcurrentHashMap<String, Float>()
                         val workerLimit = Semaphore(permits = 6)
+
+                        // Nếu là video cục bộ hoặc đã tải sẵn -> phân tích đường bao RMS âm thanh gốc để bám tiếng nói thật
+                        val alignedWindows: Map<Int, CueTimingWindow> = if (isImmediateLocal && appContext != null && !resolvedImmediateUri.isNullOrBlank()) {
+                            runCatching {
+                                AudioSpeechAlignmentHelper.refineCueWindowsFromVideoAudio(
+                                    context = appContext,
+                                    videoSourceUri = resolvedImmediateUri,
+                                    cues = cuesToDub,
+                                )
+                            }.getOrDefault(emptyMap())
+                        } else {
+                            emptyMap()
+                        }
+                        val refinedCount = alignedWindows.values.count { it.refinedByAudio }
+                        val alignmentLabel = if (refinedCount > 0) {
+                            "Khớp âm thanh gốc ($refinedCount/$total câu) + phụ đề"
+                        } else {
+                            "Khớp phụ đề + tự nén tốc độ giọng Việt"
+                        }
+                        _uiState.update { s ->
+                            s.copy(
+                                result = s.result.copy(
+                                    liveDub = s.result.liveDub.copy(
+                                        alignedCueWindows = alignedWindows,
+                                        isAudioAligned = refinedCount > 0,
+                                        alignmentLabel = alignmentLabel,
+                                    )
+                                )
+                            )
+                        }
 
                         try {
                             cuesToDub.mapIndexed { idx, cue ->
@@ -1513,19 +1572,24 @@ class VietDubViewModel(
 
                                         val cueVoice = voiceByRoleId[cue.speakerId] ?: defaultVoice
                                         var estimatedMsPerChar = estimatedMsPerCharByVoice[cueVoice.id] ?: 62f
-                                        val cueDurationMs = (cue.endMs - cue.startMs).coerceAtLeast(300L)
-                                        val nextStartMs = cuesToDub.getOrNull(idx + 1)?.startMs
-                                        val availableWindowMs = if (nextStartMs != null && nextStartMs > cue.startMs + 80L) {
-                                            min((nextStartMs - cue.startMs - 20L).coerceAtLeast(220L), cueDurationMs + 350L)
+                                        val alignedWin = alignedWindows[cue.index]
+                                        val cueStartMs = alignedWin?.startMs ?: cue.startMs
+                                        val cueEndMs = alignedWin?.endMs ?: cue.endMs
+                                        val cueDurationMs = (cueEndMs - cueStartMs).coerceAtLeast(280L)
+                                        val nextCue = cuesToDub.getOrNull(idx + 1)
+                                        val nextStartMs = nextCue?.let { alignedWindows[it.index]?.startMs ?: it.startMs }
+                                        val availableWindowMs = if (nextStartMs != null && nextStartMs > cueStartMs + 80L) {
+                                            min((nextStartMs - cueStartMs - 20L).coerceAtLeast(220L), cueDurationMs + 300L)
                                         } else {
                                             cueDurationMs
                                         }
 
+                                        // Không giới hạn trần tốc độ tối đa khi bật tự động khớp mốc thời gian
                                         var targetRate = baseSpeed
                                         if (autoFitSpeed) {
                                             val est1xMs = (cleanText.length * estimatedMsPerChar).toLong() + 100L
                                             val neededRate = est1xMs.toFloat() / availableWindowMs.toFloat()
-                                            targetRate = max(baseSpeed, neededRate).coerceIn(0.5f, 4.0f)
+                                            targetRate = max(baseSpeed, neededRate).coerceAtLeast(0.5f)
                                         }
 
                                         val wavOut = File(cacheDir, "live_cue_${cue.index}_${idx}.wav")
@@ -1538,27 +1602,53 @@ class VietDubViewModel(
                                             )
                                         }.getOrDefault("")
 
+                                        var appliedTotalSpeed = targetRate
                                         if (wavPath.isNotBlank() && File(wavPath).length() > 44L) {
-                                            readyMap[cue.index] = wavPath
-                                            if (autoFitSpeed && cleanText.length >= 6) {
-                                                val actualMs = readWavDurationMs(File(wavPath))
-                                                if (actualMs > 180L) {
-                                                    val obs = ((actualMs - 90L).coerceAtLeast(70L) * targetRate) / cleanText.length.toFloat()
-                                                    estimatedMsPerChar = (estimatedMsPerChar * 0.70f) + (obs.coerceIn(32f, 125f) * 0.30f)
-                                                    estimatedMsPerCharByVoice[cueVoice.id] = estimatedMsPerChar
+                                            val wavFile = File(wavPath)
+                                            val actualMs = readWavDurationMs(wavFile)
+                                            if (autoFitSpeed && cleanText.length >= 6 && actualMs > 180L) {
+                                                val obs = ((actualMs - 90L).coerceAtLeast(70L) * targetRate) / cleanText.length.toFloat()
+                                                estimatedMsPerChar = (estimatedMsPerChar * 0.70f) + (obs.coerceIn(32f, 125f) * 0.30f)
+                                                estimatedMsPerCharByVoice[cueVoice.id] = estimatedMsPerChar
+                                            }
+                                            // Đo lại thời lượng thật của WAV và nén SOLA (không giới hạn trần 1x, 2x, 3x, 4x+...) nếu vẫn vượt khung nói
+                                            if (autoFitSpeed && actualMs > availableWindowMs + 35L) {
+                                                val extraFactor = AudioSpeechAlignmentHelper.computeExactCompressionFactor(
+                                                    actualWavMs = actualMs,
+                                                    targetWindowMs = availableWindowMs,
+                                                )
+                                                if (extraFactor > 1.03f) {
+                                                    runCatching {
+                                                        val rawWav = wavFile.readBytes()
+                                                        if (rawWav.size > 44) {
+                                                            val sr = readWavSampleRate(rawWav)
+                                                            val pcmBody = rawWav.copyOfRange(44, rawWav.size)
+                                                            val compressed = Mp3ToWavDecoder.applySpeedToMonoPcmBytes(
+                                                                pcmBytes = pcmBody,
+                                                                sampleRate = sr,
+                                                                speedFactor = extraFactor,
+                                                            )
+                                                            Mp3ToWavDecoder.writeWavFile(wavFile, compressed, sr, channels = 1)
+                                                            appliedTotalSpeed = targetRate * extraFactor
+                                                        }
+                                                    }
                                                 }
                                             }
+                                            readyMap[cue.index] = wavPath
+                                            speedMap[cue.index] = appliedTotalSpeed
                                         }
 
                                         val done = completed.incrementAndGet()
                                         if (done <= 6 || done == total || done % 2 == 0) {
                                             val snapshot = HashMap(readyMap)
+                                            val speedSnapshot = HashMap(speedMap)
                                             _uiState.update { s ->
                                                 s.copy(
                                                     result = s.result.copy(
                                                         liveDub = s.result.liveDub.copy(
                                                             synthesizedCount = done,
                                                             readyCueAudioPaths = snapshot,
+                                                            cueSpeedMultipliers = speedSnapshot,
                                                             statusMessage = if (done < total) {
                                                                 "Đã sẵn sàng $done/$total câu giọng Việt (có thể xem ngay)."
                                                             } else {
@@ -1574,6 +1664,7 @@ class VietDubViewModel(
                             }.awaitAll()
 
                             val finalSnapshot = HashMap(readyMap)
+                            val finalSpeedSnapshot = HashMap(speedMap)
                             _uiState.update { s ->
                                 s.copy(
                                     result = s.result.copy(
@@ -1581,7 +1672,12 @@ class VietDubViewModel(
                                             isSynthesizing = false,
                                             synthesizedCount = total,
                                             readyCueAudioPaths = finalSnapshot,
-                                            statusMessage = "Đã tạo xong toàn bộ ${finalSnapshot.size}/$total câu giọng Việt.",
+                                            cueSpeedMultipliers = finalSpeedSnapshot,
+                                            statusMessage = if (finalSnapshot.isEmpty()) {
+                                                "Không tạo được giọng đọc Việt (kiểm tra mạng hoặc chọn giọng hệ thống máy)."
+                                            } else {
+                                                "Đã tạo xong toàn bộ ${finalSnapshot.size}/$total câu giọng Việt."
+                                            },
                                         )
                                     )
                                 )
@@ -1596,6 +1692,14 @@ class VietDubViewModel(
                 ttsJob?.join()
             }
         }
+    }
+
+    private fun readWavSampleRate(wavBytes: ByteArray): Int {
+        if (wavBytes.size < 28) return 24000
+        return ((wavBytes[24].toInt() and 0xFF) or
+            ((wavBytes[25].toInt() and 0xFF) shl 8) or
+            ((wavBytes[26].toInt() and 0xFF) shl 16) or
+            ((wavBytes[27].toInt() and 0xFF) shl 24)).coerceIn(8000, 96000)
     }
 
     private fun clearLiveDubAudioCache() {
@@ -2266,6 +2370,7 @@ class VietDubViewModel(
                         videoDubbingExporter = VideoDubbingExporter(context),
                         appUpdateChecker = AppUpdateChecker(httpClient),
                         cacheRootDir = context.cacheDir,
+                        appContext = context,
                     )
                     vm.viewModelScope.launch {
                         settingsRepo.settingsFlow.collect { s ->

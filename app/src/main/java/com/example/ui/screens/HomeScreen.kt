@@ -68,6 +68,7 @@ import com.example.ui.components.StatusPill
 import com.example.ui.components.TonalFlatCard
 import com.example.ui.components.TonalSegmentedGrid
 import com.example.ui.components.TonalSegmentedRow
+import com.example.ui.components.VoicePickerDialog
 import com.example.ui.state.VietDubUiState
 import com.example.ui.theme.VietDubAccent
 import com.example.ui.theme.VietDubBg
@@ -97,6 +98,7 @@ fun HomeScreen(
     onOpenDictionarySettings: () -> Unit,
     onSelectVoice: (VoiceOption) -> Unit,
     onTogglePreviewVoice: () -> Unit,
+    onPreviewVoice: (VoiceOption) -> Unit,
     onStartTranslate: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -218,13 +220,16 @@ fun HomeScreen(
                 onOpenDictionarySettings = onOpenDictionarySettings,
             )
 
-            // Khối chọn giọng đọc + nút Nghe thử Android TTS
+            // Khối chọn giọng đọc + nút Nghe thử (bảng pop-up có tìm kiếm & lọc nguồn)
             VoiceSelectorCard(
                 voices = uiState.availableVoices,
                 selectedVoiceId = uiState.settings.selectedVoiceId,
                 isPreviewing = uiState.isPreviewingVoice,
+                previewingVoiceId = uiState.previewingVoiceId,
+                previewErrorMessage = uiState.previewErrorMessage,
                 onSelectVoice = onSelectVoice,
                 onTogglePreview = onTogglePreviewVoice,
+                onPreviewVoice = onPreviewVoice,
             )
 
             // Nút hành động chính: Dịch phụ đề
@@ -667,10 +672,13 @@ private fun VoiceSelectorCard(
     voices: List<VoiceOption>,
     selectedVoiceId: String,
     isPreviewing: Boolean,
+    previewingVoiceId: String?,
+    previewErrorMessage: String?,
     onSelectVoice: (VoiceOption) -> Unit,
     onTogglePreview: () -> Unit,
+    onPreviewVoice: (VoiceOption) -> Unit,
 ) {
-    var expanded by remember { mutableStateOf(false) }
+    var showPicker by remember { mutableStateOf(false) }
     val selectedVoice = voices.firstOrNull { it.id == selectedVoiceId }
         ?: voices.firstOrNull { it.isAvailableNow }
 
@@ -682,7 +690,7 @@ private fun VoiceSelectorCard(
         ) {
             SectionHeader(
                 title = "Giọng đọc dự kiến",
-                subtitle = "Giọng Neural trực tuyến (Hoài My · Nam Minh · Google Dịch), tốc độ cao",
+                subtitle = "Chạm để mở bảng chọn ${voices.size} giọng (Edge Neural · Google · Hệ thống máy)",
                 modifier = Modifier.weight(1f),
             )
             Icon(
@@ -698,76 +706,55 @@ private fun VoiceSelectorCard(
             horizontalArrangement = Arrangement.spacedBy(10.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Box(modifier = Modifier.weight(1f)) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(min = 52.dp)
-                        .clip(RoundedCornerShape(12.dp))
-                        .background(VietDubSurface2)
-                        .border(1.dp, VietDubBorder, RoundedCornerShape(12.dp))
-                        .clickable { expanded = true }
-                        .testTag("voice_selector_dropdown")
-                        .padding(horizontal = 12.dp, vertical = 8.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = selectedVoice?.name ?: "Hoài My · Nữ chuẩn (Tự nhiên)",
-                            style = MaterialTheme.typography.titleSmall,
-                            color = VietDubTextPrimary,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                        Text(
-                            text = selectedVoice?.badge ?: "Edge Neural · Nhanh",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = VietDubCyan,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                    Icon(
-                        imageVector = Icons.Default.KeyboardArrowDown,
-                        contentDescription = null,
-                        tint = VietDubTextSecondary,
-                        modifier = Modifier.size(18.dp),
+            Row(
+                modifier = Modifier
+                    .weight(1f)
+                    .heightIn(min = 52.dp)
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(VietDubSurface2)
+                    .border(1.dp, VietDubBorder, RoundedCornerShape(12.dp))
+                    .clickable { showPicker = true }
+                    .testTag("voice_selector_dropdown")
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = selectedVoice?.name ?: "Hoài My · Nữ chuẩn (Tự nhiên)",
+                        style = MaterialTheme.typography.titleSmall,
+                        color = VietDubTextPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        text = selectedVoice?.badge ?: "Edge Neural · Nhanh",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = VietDubCyan,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                     )
                 }
+                Icon(
+                    imageVector = Icons.Default.KeyboardArrowDown,
+                    contentDescription = "Mở bảng chọn giọng",
+                    tint = VietDubTextSecondary,
+                    modifier = Modifier.size(18.dp),
+                )
+            }
 
-                DropdownMenu(
-                    expanded = expanded,
-                    onDismissRequest = { expanded = false },
-                    modifier = Modifier.background(VietDubSurface2),
-                ) {
-                    voices.forEach { voice ->
-                        DropdownMenuItem(
-                            text = {
-                                Column {
-                                    Text(
-                                        text = voice.name,
-                                        color = when {
-                                            voice.id == selectedVoiceId -> VietDubAccent
-                                            voice.isAvailableNow -> VietDubTextPrimary
-                                            else -> VietDubTextMuted
-                                        },
-                                        style = MaterialTheme.typography.bodyMedium,
-                                    )
-                                    Text(
-                                        text = voice.badge,
-                                        color = if (voice.isAvailableNow) VietDubCyan else VietDubWarning,
-                                        style = MaterialTheme.typography.bodySmall,
-                                    )
-                                }
-                            },
-                            onClick = {
-                                expanded = false
-                                onSelectVoice(voice)
-                            },
-                        )
-                    }
-                }
+            if (showPicker) {
+                VoicePickerDialog(
+                    title = "Chọn giọng đọc",
+                    voices = voices,
+                    selectedVoiceId = selectedVoice?.id,
+                    isPreviewingVoice = isPreviewing,
+                    previewingVoiceId = previewingVoiceId,
+                    previewErrorMessage = previewErrorMessage,
+                    onSelectVoice = onSelectVoice,
+                    onPreviewVoice = onPreviewVoice,
+                    onDismiss = { showPicker = false },
+                )
             }
 
             OutlinedButton(

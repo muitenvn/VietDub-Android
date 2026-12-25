@@ -296,7 +296,7 @@ fun SettingsScreen(
                         )
                         val count = uiState.availableVoices.count { it.isAvailableNow }
                         Text(
-                            text = "Sẵn sàng $count giọng Neural trực tuyến (Hoài My · Nam Minh · Google Dịch chỉnh tốc độ, không dùng giọng hệ thống).",
+                            text = "Sẵn sàng $count giọng (Edge Neural Hoài My · Nam Minh · Google Dịch · giọng hệ thống Android offline). Chọn nhanh bằng bảng pop-up có tìm kiếm & nghe thử.",
                             style = MaterialTheme.typography.bodySmall,
                             color = VietDubCyan,
                         )

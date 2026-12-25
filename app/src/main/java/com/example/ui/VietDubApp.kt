@@ -361,6 +361,7 @@ private fun VietDubTabContent(
             onOpenDictionarySettings = { viewModel.selectTab(AppTab.SETTINGS) },
             onSelectVoice = viewModel::selectVoice,
             onTogglePreviewVoice = viewModel::toggleVoicePreview,
+            onPreviewVoice = viewModel::previewSpecificVoice,
             onStartTranslate = viewModel::startTranslationJob,
             modifier = modifier,
         )
@@ -381,6 +382,7 @@ private fun VietDubTabContent(
             availableVoices = uiState.availableVoices,
             isPreviewingVoice = uiState.isPreviewingVoice,
             previewingVoiceId = uiState.previewingVoiceId,
+            previewErrorMessage = uiState.previewErrorMessage,
             onSearchQueryChange = viewModel::onSearchQueryChanged,
             onDisplayModeChange = viewModel::setResultDisplayMode,
             onExportModeChange = viewModel::setResultExportMode,

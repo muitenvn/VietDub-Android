@@ -34,9 +34,12 @@ class CompositeTtsProvider(
     @Volatile
     private var cachedAndroidFallbackFemale: VoiceOption? = null
 
+    private val previewGeneration = java.util.concurrent.atomic.AtomicLong(0L)
+
     override suspend fun listVoices(): List<VoiceOption> {
         val edgeVoices = edgeNeuralTtsProvider.listVoices()
         val googleOnlineVoices = googleTranslateTtsProvider.listVoices()
+        val androidVoices = runCatching { androidTtsProvider.listVoices() }.getOrDefault(emptyList())
 
         cachedEdgeFemaleFallback = edgeVoices.firstOrNull {
             it.id == EdgeNeuralTtsProvider.VOICE_HOAIMY_CHUAN
@@ -44,44 +47,164 @@ class CompositeTtsProvider(
         cachedGoogleFemaleFallback = googleOnlineVoices.firstOrNull {
             it.id == GoogleTranslateTtsProvider.VOICE_VI_FEMALE_ONLINE
         } ?: googleOnlineVoices.firstOrNull()
-
-        // Chỉ chuẩn bị sẵn giọng Android ở chế độ nền cho tình huống mất mạng hoàn toàn, KHÔNG thêm vào danh sách chọn
-        val androidBackupVoices = runCatching { androidTtsProvider.listVoices() }.getOrDefault(emptyList())
-        cachedAndroidFallbackFemale = androidBackupVoices.firstOrNull {
+        cachedAndroidFallbackFemale = androidVoices.firstOrNull {
             it.id == AndroidSystemTtsProvider.PRESET_NU_CHUAN
-        } ?: androidBackupVoices.firstOrNull()
-        cachedAndroidFallbackMale = androidBackupVoices.firstOrNull {
+        } ?: androidVoices.firstOrNull()
+        cachedAndroidFallbackMale = androidVoices.firstOrNull {
             it.id == AndroidSystemTtsProvider.PRESET_NAM_CHUAN
-        } ?: androidBackupVoices.firstOrNull()
+        } ?: androidVoices.firstOrNull()
 
-        return edgeVoices + googleOnlineVoices
+        return edgeVoices + googleOnlineVoices + androidVoices
     }
 
     override fun previewVoice(
         voice: VoiceOption,
         sampleText: String,
         onSpeakingStateChanged: (Boolean) -> Unit,
+        onError: ((String) -> Unit)?,
     ) {
-        stopPreview()
+        val gen = previewGeneration.incrementAndGet()
+        stopAllProviders()
+
         when (voice.providerType) {
             VoiceProviderType.FREE_ONLINE_EDGE_STAGE2 -> {
-                edgeNeuralTtsProvider.previewVoice(voice, sampleText, onSpeakingStateChanged)
+                edgeNeuralTtsProvider.previewVoice(
+                    voice = voice,
+                    sampleText = sampleText,
+                    onSpeakingStateChanged = { speaking ->
+                        if (previewGeneration.get() == gen) onSpeakingStateChanged(speaking)
+                    },
+                    onError = { errMsg ->
+                        if (previewGeneration.get() != gen) return@previewVoice
+                        // Tự chuyển sang giọng dự phòng nghe được ngay và báo rõ nguyên nhân thật
+                        val isFemale = isFemaleVoice(voice)
+                        if (isFemale) {
+                            val googleFallback = cachedGoogleFemaleFallback ?: defaultGoogleFemaleVoice()
+                            onError?.invoke("Edge Neural lỗi ($errMsg). Đang phát tạm giọng dự phòng Google Dịch.")
+                            googleTranslateTtsProvider.previewVoice(
+                                voice = googleFallback,
+                                sampleText = sampleText,
+                                onSpeakingStateChanged = { speaking ->
+                                    if (previewGeneration.get() == gen) onSpeakingStateChanged(speaking)
+                                },
+                                onError = { googleErr ->
+                                    if (previewGeneration.get() != gen) return@previewVoice
+                                    val offlineFallback = cachedAndroidFallbackFemale ?: defaultAndroidFallback(isFemale = true)
+                                    onError?.invoke("Edge & Google đều lỗi ($googleErr). Đang phát tạm giọng hệ thống.")
+                                    androidTtsProvider.previewVoice(
+                                        voice = offlineFallback,
+                                        sampleText = sampleText,
+                                        onSpeakingStateChanged = { speaking ->
+                                            if (previewGeneration.get() == gen) onSpeakingStateChanged(speaking)
+                                        },
+                                        onError = { sysErr ->
+                                            if (previewGeneration.get() == gen) onError?.invoke(sysErr)
+                                        },
+                                    )
+                                },
+                            )
+                        } else {
+                            val offlineFallback = cachedAndroidFallbackMale ?: defaultAndroidFallback(isFemale = false)
+                            onError?.invoke("Edge Neural lỗi ($errMsg). Đang phát tạm giọng Nam của máy.")
+                            androidTtsProvider.previewVoice(
+                                voice = offlineFallback,
+                                sampleText = sampleText,
+                                onSpeakingStateChanged = { speaking ->
+                                    if (previewGeneration.get() == gen) onSpeakingStateChanged(speaking)
+                                },
+                                onError = { sysErr ->
+                                    if (previewGeneration.get() == gen) onError?.invoke(sysErr)
+                                },
+                            )
+                        }
+                    },
+                )
             }
             VoiceProviderType.GOOGLE_TRANSLATE_FREE_ONLINE -> {
-                googleTranslateTtsProvider.previewVoice(voice, sampleText, onSpeakingStateChanged)
+                googleTranslateTtsProvider.previewVoice(
+                    voice = voice,
+                    sampleText = sampleText,
+                    onSpeakingStateChanged = { speaking ->
+                        if (previewGeneration.get() == gen) onSpeakingStateChanged(speaking)
+                    },
+                    onError = { errMsg ->
+                        if (previewGeneration.get() != gen) return@previewVoice
+                        val offlineFallback = cachedAndroidFallbackFemale ?: defaultAndroidFallback(isFemale = true)
+                        onError?.invoke("Google Dịch TTS lỗi ($errMsg). Đang phát tạm giọng hệ thống.")
+                        androidTtsProvider.previewVoice(
+                            voice = offlineFallback,
+                            sampleText = sampleText,
+                            onSpeakingStateChanged = { speaking ->
+                                if (previewGeneration.get() == gen) onSpeakingStateChanged(speaking)
+                            },
+                            onError = { sysErr ->
+                                if (previewGeneration.get() == gen) onError?.invoke(sysErr)
+                            },
+                        )
+                    },
+                )
+            }
+            VoiceProviderType.ANDROID_SYSTEM_TTS -> {
+                androidTtsProvider.previewVoice(
+                    voice = voice,
+                    sampleText = sampleText,
+                    onSpeakingStateChanged = { speaking ->
+                        if (previewGeneration.get() == gen) onSpeakingStateChanged(speaking)
+                    },
+                    onError = { sysErr ->
+                        if (previewGeneration.get() == gen) onError?.invoke(sysErr)
+                    },
+                )
             }
             else -> {
-                // Nếu vì dữ liệu cũ còn lưu ID giọng hệ thống -> chuyển mượt sang Hoài My / Nam Minh tương ứng
                 val mappedEdge = mapLegacyVoiceToEdge(voice)
-                edgeNeuralTtsProvider.previewVoice(mappedEdge, sampleText, onSpeakingStateChanged)
+                edgeNeuralTtsProvider.previewVoice(
+                    voice = mappedEdge,
+                    sampleText = sampleText,
+                    onSpeakingStateChanged = { speaking ->
+                        if (previewGeneration.get() == gen) onSpeakingStateChanged(speaking)
+                    },
+                    onError = { errMsg ->
+                        if (previewGeneration.get() == gen) onError?.invoke(errMsg)
+                    },
+                )
             }
         }
     }
 
-    override fun stopPreview() {
+    private fun stopAllProviders() {
         edgeNeuralTtsProvider.stopPreview()
         googleTranslateTtsProvider.stopPreview()
         androidTtsProvider.stopPreview()
+    }
+
+    override fun stopPreview() {
+        previewGeneration.incrementAndGet()
+        stopAllProviders()
+    }
+
+    private fun defaultAndroidFallback(isFemale: Boolean): VoiceOption {
+        return if (isFemale) {
+            VoiceOption(
+                id = AndroidSystemTtsProvider.PRESET_NU_CHUAN,
+                name = "Nữ chuẩn (Offline)",
+                languageTag = "vi-VN",
+                providerType = VoiceProviderType.ANDROID_SYSTEM_TTS,
+                isAvailableNow = true,
+                badge = "Miễn phí · Offline",
+                pitch = 1.12f,
+            )
+        } else {
+            VoiceOption(
+                id = AndroidSystemTtsProvider.PRESET_NAM_CHUAN,
+                name = "Nam chuẩn (Offline)",
+                languageTag = "vi-VN",
+                providerType = VoiceProviderType.ANDROID_SYSTEM_TTS,
+                isAvailableNow = true,
+                badge = "Miễn phí · Offline",
+                pitch = 0.88f,
+            )
+        }
     }
 
     override suspend fun synthesizeToFile(
@@ -99,7 +222,7 @@ class CompositeTtsProvider(
                 } catch (ce: CancellationException) {
                     throw ce
                 } catch (_: Exception) {
-                    // Dự phòng chéo sang Google Dịch (nếu là giọng nữ, vẫn giữ đúng giọng nữ + chỉnh tốc độ SOLA)
+                    // Dự phòng chéo sang Google Dịch (giữ đúng giọng nữ + chỉnh tốc độ SOLA)
                     if (isFemaleVoice) {
                         val googleFemale = cachedGoogleFemaleFallback ?: defaultGoogleFemaleVoice()
                         try {
@@ -131,6 +254,10 @@ class CompositeTtsProvider(
                     }
                 }
                 return synthesizeOfflineEmergencyFallback(text, isFemale = true, speechRate = speechRate, outputFilePath = outputFilePath)
+            }
+
+            VoiceProviderType.ANDROID_SYSTEM_TTS -> {
+                return androidTtsProvider.synthesizeToFile(text, voice, speechRate, outputFilePath)
             }
 
             else -> {

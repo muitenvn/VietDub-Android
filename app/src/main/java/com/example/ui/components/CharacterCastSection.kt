@@ -28,8 +28,6 @@ import androidx.compose.material.icons.filled.RecordVoiceOver
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.SwapHoriz
 import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -83,6 +81,7 @@ fun CharacterCastCard(
     availableVoices: List<VoiceOption>,
     isPreviewingVoice: Boolean,
     previewingVoiceId: String?,
+    previewErrorMessage: String? = null,
     isBusy: Boolean,
     canAutoSplit: Boolean,
     onAddCharacter: () -> Unit,
@@ -141,6 +140,7 @@ fun CharacterCastCard(
                     usableVoices = usableVoices,
                     isPreviewingVoice = isPreviewingVoice,
                     previewingVoiceId = previewingVoiceId,
+                    previewErrorMessage = previewErrorMessage,
                     canRemove = characters.size > 1 && !isBusy,
                     isBusy = isBusy,
                     onSelectVoice = { voiceId -> onSelectCharacterVoice(role.id, voiceId) },
@@ -251,13 +251,14 @@ private fun CharacterRoleRow(
     usableVoices: List<VoiceOption>,
     isPreviewingVoice: Boolean,
     previewingVoiceId: String?,
+    previewErrorMessage: String?,
     canRemove: Boolean,
     isBusy: Boolean,
     onSelectVoice: (String) -> Unit,
     onPreviewVoice: (VoiceOption) -> Unit,
     onRemove: () -> Unit,
 ) {
-    var expanded by remember { mutableStateOf(false) }
+    var showVoicePicker by remember { mutableStateOf(false) }
     val selectedVoice = usableVoices.firstOrNull { it.id == role.voiceId } ?: usableVoices.firstOrNull()
     val roleColor = speakerColorFor(role.colorIndex)
     val isThisVoicePlaying = isPreviewingVoice && selectedVoice != null && previewingVoiceId == selectedVoice.id
@@ -323,73 +324,55 @@ private fun CharacterRoleRow(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Box(modifier = Modifier.weight(1f)) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(min = 48.dp)
-                        .clip(RoundedCornerShape(8.dp))
-                        .background(VietDubSurface)
-                        .border(1.dp, VietDubBorder, RoundedCornerShape(8.dp))
-                        .clickable(enabled = !isBusy) { expanded = true }
-                        .testTag("character_voice_picker_${role.id}")
-                        .padding(horizontal = 10.dp, vertical = 6.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = selectedVoice?.name ?: "Giọng mặc định",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = VietDubTextPrimary,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                        Text(
-                            text = selectedVoice?.badge ?: "Miễn phí",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = VietDubCyan,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                    Icon(
-                        imageVector = Icons.Default.KeyboardArrowDown,
-                        contentDescription = null,
-                        tint = VietDubTextSecondary,
-                        modifier = Modifier.size(18.dp),
+            Row(
+                modifier = Modifier
+                    .weight(1f)
+                    .heightIn(min = 48.dp)
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(VietDubSurface)
+                    .border(1.dp, VietDubBorder, RoundedCornerShape(8.dp))
+                    .clickable(enabled = !isBusy) { showVoicePicker = true }
+                    .testTag("character_voice_picker_${role.id}")
+                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = selectedVoice?.name ?: "Giọng mặc định",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = VietDubTextPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        text = selectedVoice?.badge ?: "Miễn phí",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = VietDubCyan,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                     )
                 }
+                Icon(
+                    imageVector = Icons.Default.KeyboardArrowDown,
+                    contentDescription = "Mở bảng chọn giọng cho ${role.name}",
+                    tint = VietDubTextSecondary,
+                    modifier = Modifier.size(18.dp),
+                )
+            }
 
-                DropdownMenu(
-                    expanded = expanded,
-                    onDismissRequest = { expanded = false },
-                    modifier = Modifier.background(VietDubSurface2),
-                ) {
-                    usableVoices.forEach { voice ->
-                        val isSelected = voice.id == selectedVoice?.id
-                        DropdownMenuItem(
-                            text = {
-                                Column {
-                                    Text(
-                                        text = voice.name,
-                                        style = MaterialTheme.typography.bodyMedium,
-                                        color = if (isSelected) VietDubAccent else VietDubTextPrimary,
-                                    )
-                                    Text(
-                                        text = voice.badge,
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = VietDubCyan,
-                                    )
-                                }
-                            },
-                            onClick = {
-                                expanded = false
-                                onSelectVoice(voice.id)
-                            },
-                        )
-                    }
-                }
+            if (showVoicePicker) {
+                VoicePickerDialog(
+                    title = "Chọn giọng cho ${role.name}",
+                    voices = usableVoices,
+                    selectedVoiceId = selectedVoice?.id,
+                    isPreviewingVoice = isPreviewingVoice,
+                    previewingVoiceId = previewingVoiceId,
+                    previewErrorMessage = previewErrorMessage,
+                    onSelectVoice = { picked -> onSelectVoice(picked.id) },
+                    onPreviewVoice = onPreviewVoice,
+                    onDismiss = { showVoicePicker = false },
+                )
             }
 
             IconButton(

@@ -69,6 +69,7 @@ interface TtsProvider {
         voice: VoiceOption,
         sampleText: String,
         onSpeakingStateChanged: (Boolean) -> Unit,
+        onError: ((String) -> Unit)? = null,
     )
 
     fun stopPreview()

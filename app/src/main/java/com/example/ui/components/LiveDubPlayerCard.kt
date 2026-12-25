@@ -104,6 +104,7 @@ fun LiveDubPlayerPanel(
     originalAudioVolume: Float,
     dubbedAudioVolume: Float,
     duckingReleaseMs: Long,
+    dubbedSpeechSpeed: Float = 1.0f,
     onAutoPauseChange: (Boolean) -> Unit,
     onSkipAmbientChange: (Boolean) -> Unit,
     onRegenerateAudio: () -> Unit,
@@ -135,6 +136,7 @@ fun LiveDubPlayerPanel(
     val latestOrigVol by rememberUpdatedState(originalAudioVolume)
     val latestDubVol by rememberUpdatedState(dubbedAudioVolume)
     val latestReleaseMs by rememberUpdatedState(duckingReleaseMs)
+    val latestDubSpeed by rememberUpdatedState(dubbedSpeechSpeed)
     val latestOnPlaybackError by rememberUpdatedState(onPlaybackError)
 
     DisposableEffect(Unit) {
@@ -240,7 +242,11 @@ fun LiveDubPlayerPanel(
             val mp = videoPlayer
             if (mp != null) {
                 val pos = runCatching { mp.currentPosition.toLong().coerceAtLeast(0L) }.getOrDefault(currentPosMs)
-                val cue = LiveDubTimelineHelper.findActiveCue(pos, latestCues)
+                val cue = LiveDubTimelineHelper.findActiveCueWithWindows(
+                    positionMs = pos,
+                    cues = latestCues,
+                    alignedWindows = latestLiveDub.alignedCueWindows,
+                )
 
                 // Tự dừng cuối câu (kiểu Language Reactor)
                 val currentActive = activeCue
@@ -267,6 +273,7 @@ fun LiveDubPlayerPanel(
                 activeCue = cue
 
                 if (isPlaying) {
+                    val liveRelativeSpeed = latestDubSpeed.coerceIn(0.6f, 4.0f)
                     if (cue != null) {
                         val wavPath = latestLiveDub.readyCueAudioPaths[cue.index]
                         if (wavPath != null && lastTriggeredCueIdx != cue.index) {
@@ -274,6 +281,13 @@ fun LiveDubPlayerPanel(
                                 cueIndex = cue.index,
                                 wavFilePath = wavPath,
                                 volume = latestDubVol,
+                                playbackSpeed = if (liveRelativeSpeed > 1.03f || liveRelativeSpeed < 0.97f) {
+                                    // Chỉ nhân nhẹ nếu user tự kéo thanh tốc độ khác 1.0x lúc đang xem
+                                    val synthesizedSpeed = latestLiveDub.cueSpeedMultipliers[cue.index] ?: 1.0f
+                                    if (synthesizedSpeed > 1.05f) 1.0f else liveRelativeSpeed
+                                } else {
+                                    1.0f
+                                },
                                 onComplete = { _ ->
                                     lastDubEndMs = runCatching { mp.currentPosition.toLong() }.getOrDefault(pos)
                                 },
@@ -288,6 +302,12 @@ fun LiveDubPlayerPanel(
 
                     val speaking = dubAudioPlayer.isPlaying
                     dubAudioPlayer.setVolume(latestDubVol)
+                    if (speaking && cue != null) {
+                        val synthesizedSpeed = latestLiveDub.cueSpeedMultipliers[cue.index] ?: 1.0f
+                        if (synthesizedSpeed <= 1.05f) {
+                            dubAudioPlayer.setPlaybackSpeed(liveRelativeSpeed)
+                        }
+                    }
                     val targetOrigVol = LiveDubTimelineHelper.computeOriginalVolume(
                         baseDuckVolume = latestOrigVol,
                         isDubSpeaking = speaking,
@@ -310,7 +330,11 @@ fun LiveDubPlayerPanel(
         prevPosMs = safeTarget
         currentPosMs = safeTarget
         runCatching { videoPlayer?.seekTo(safeTarget.toInt()) }
-        activeCue = LiveDubTimelineHelper.findActiveCue(safeTarget, cues)
+        activeCue = LiveDubTimelineHelper.findActiveCueWithWindows(
+            positionMs = safeTarget,
+            cues = cues,
+            alignedWindows = latestLiveDub.alignedCueWindows,
+        )
     }
 
     val togglePlayPause: () -> Unit = {
@@ -343,15 +367,29 @@ fun LiveDubPlayerPanel(
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            StatusPill(
-                text = if (liveDub.totalDubbableCount > 0) {
-                    "Giọng Việt: ${liveDub.readyCueAudioPaths.size}/${liveDub.totalDubbableCount} câu"
-                } else {
-                    "Đang chuẩn bị"
-                },
-                containerColor = VietDubSelected,
-                contentColor = if (liveDub.isSynthesizing) VietDubCyan else VietDubAccent,
-            )
+            Row(
+                modifier = Modifier.weight(1f),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                StatusPill(
+                    text = if (liveDub.totalDubbableCount > 0) {
+                        "Giọng Việt: ${liveDub.readyCueAudioPaths.size}/${liveDub.totalDubbableCount} câu"
+                    } else {
+                        "Đang chuẩn bị"
+                    },
+                    containerColor = VietDubSelected,
+                    contentColor = if (liveDub.isSynthesizing) VietDubCyan else VietDubAccent,
+                )
+                val curSpeed = activeCue?.let { liveDub.cueSpeedMultipliers[it.index] }
+                if (curSpeed != null) {
+                    StatusPill(
+                        text = String.format(java.util.Locale.US, "%.1fx", curSpeed),
+                        containerColor = VietDubSurface,
+                        contentColor = if (curSpeed >= 1.5f) VietDubWarning else VietDubCyan,
+                    )
+                }
+            }
 
             IconButton(
                 onClick = {
@@ -566,6 +604,13 @@ fun LiveDubPlayerPanel(
                     text = SrtVttParser.formatTimestampShort(durationMs),
                     style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFontFamily),
                     color = VietDubTextSecondary,
+                )
+            }
+            if (liveDub.alignmentLabel.isNotBlank()) {
+                Text(
+                    text = liveDub.alignmentLabel,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = if (liveDub.isAudioAligned) VietDubAccent else VietDubTextMuted,
                 )
             }
         }

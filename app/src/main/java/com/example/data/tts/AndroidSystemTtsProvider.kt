@@ -245,10 +245,12 @@ class AndroidSystemTtsProvider(
         voice: VoiceOption,
         sampleText: String,
         onSpeakingStateChanged: (Boolean) -> Unit,
+        onError: ((String) -> Unit)?,
     ) {
         val engine = tts
         if (!isReady || engine == null) {
             onSpeakingStateChanged(false)
+            onError?.invoke("Bộ đọc hệ thống Android TTS chưa sẵn sàng hoặc chưa cài giọng tiếng Việt.")
             return
         }
         activeCallback = onSpeakingStateChanged
@@ -262,9 +264,11 @@ class AndroidSystemTtsProvider(
                 val speakResult = engine.speak(cleanSample, TextToSpeech.QUEUE_FLUSH, null, utteranceId)
                 if (speakResult != TextToSpeech.SUCCESS) {
                     onSpeakingStateChanged(false)
+                    onError?.invoke("Android TTS không phát được giọng ${voice.name} (mã lỗi $speakResult).")
                 }
-            }.onFailure {
+            }.onFailure { err ->
                 onSpeakingStateChanged(false)
+                onError?.invoke("Lỗi Android TTS: ${err.message ?: "không rõ"}.")
             }
         }
     }

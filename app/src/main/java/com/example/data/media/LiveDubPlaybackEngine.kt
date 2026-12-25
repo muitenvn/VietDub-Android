@@ -14,12 +14,23 @@ import java.io.File
 object LiveDubTimelineHelper {
 
     fun findActiveCue(positionMs: Long, cues: List<SubtitleCue>): SubtitleCue? {
+        return findActiveCueWithWindows(positionMs, cues, emptyMap())
+    }
+
+    fun findActiveCueWithWindows(
+        positionMs: Long,
+        cues: List<SubtitleCue>,
+        alignedWindows: Map<Int, CueTimingWindow>,
+    ): SubtitleCue? {
         if (cues.isEmpty() || positionMs < 0L) return null
         var best: SubtitleCue? = null
         for (cue in cues) {
-            if (positionMs in cue.startMs..cue.endMs) {
+            val win = alignedWindows[cue.index]
+            val start = win?.startMs ?: cue.startMs
+            val end = win?.endMs ?: cue.endMs
+            if (positionMs in start..end) {
                 best = cue
-            } else if (cue.startMs > positionMs) {
+            } else if (start > positionMs + 300L) {
                 break
             }
         }
@@ -79,6 +90,7 @@ class LiveDubAudioPlayer {
     private var currentCueIndex: Int? = null
     private var currentPath: String? = null
     private var onCompleteCallback: ((Int) -> Unit)? = null
+    private var currentSpeed: Float = 1.0f
 
     val isPlaying: Boolean
         get() = runCatching { mediaPlayer?.isPlaying == true }.getOrDefault(false)
@@ -90,6 +102,7 @@ class LiveDubAudioPlayer {
         cueIndex: Int,
         wavFilePath: String,
         volume: Float,
+        playbackSpeed: Float = 1.0f,
         onComplete: (Int) -> Unit,
     ): Boolean {
         val file = File(wavFilePath)
@@ -97,6 +110,8 @@ class LiveDubAudioPlayer {
 
         stop()
         val safeGain = volume.coerceIn(0f, 1.0f)
+        val safeSpeed = playbackSpeed.coerceIn(0.5f, 6.0f)
+        currentSpeed = safeSpeed
         onCompleteCallback = onComplete
         return runCatching {
             val mp = MediaPlayer().apply {
@@ -125,6 +140,11 @@ class LiveDubAudioPlayer {
                     true
                 }
                 prepare()
+                if (kotlin.math.abs(safeSpeed - 1.0f) > 0.03f) {
+                    runCatching {
+                        playbackParams = playbackParams.setSpeed(safeSpeed)
+                    }
+                }
                 start()
             }
             mediaPlayer = mp
@@ -134,6 +154,18 @@ class LiveDubAudioPlayer {
         }.getOrElse {
             stop()
             false
+        }
+    }
+
+    fun setPlaybackSpeed(speed: Float) {
+        val safeSpeed = speed.coerceIn(0.5f, 6.0f)
+        if (kotlin.math.abs(currentSpeed - safeSpeed) <= 0.03f) return
+        currentSpeed = safeSpeed
+        val mp = mediaPlayer ?: return
+        runCatching {
+            if (mp.isPlaying) {
+                mp.playbackParams = mp.playbackParams.setSpeed(safeSpeed)
+            }
         }
     }
 
